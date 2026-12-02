@@ -1,65 +1,73 @@
+"""Local Qwen provider through the Ollama HTTP API."""
+
+from typing import Any
 
 import httpx
 
-OLLAMA_URL = "http://127.0.0.1:11434/api/chat"
-MODEL_NAME = "qwen2.5:3b"
+from app.core.config import settings
 
 
-async def generate_local_response(message: str) -> str:
-    """Send a message to the local Ollama AI model."""
+LOCAL_SYSTEM_PROMPT = (
+    "You are A.E.G.I.S., a helpful personal AI assistant. "
+    "Be friendly, accurate, and concise. Use previous conversation "
+    "messages when relevant. Never claim to have performed a computer "
+    "action unless an approved A.E.G.I.S. automation tool confirms it."
+)
+
+
+async def generate_local_response(
+    message: str,
+    history: list[dict[str, Any]] | None = None,
+) -> str:
+    """Generate a response using the locally installed Ollama model."""
+    messages: list[dict[str, str]] = [
+        {"role": "system", "content": LOCAL_SYSTEM_PROMPT}
+    ]
+
+    if history:
+        for item in history[-settings.chat_history_messages :]:
+            role = item.get("role")
+            content = str(item.get("content", "")).strip()
+            if role in ("user", "assistant") and content:
+                messages.append({"role": role, "content": content[-settings.chat_history_chars_per_message :]})
+
+    messages.append({"role": "user", "content": message.strip()})
 
     payload = {
-        "model": MODEL_NAME,
-        "messages": [
-            {
-                "role": "system",
-                "content": (
-                    "You are A.E.G.I.S., a helpful, intelligent "
-                    "personal AI assistant. Be friendly, clear, "
-                    "and useful. Answer in a natural conversational style."
-                ),
-            },
-            {
-                "role": "user",
-                "content": message,
-            },
-        ],
+        "model": settings.ollama_model,
+        "messages": messages,
         "stream": False,
+        "keep_alive": settings.ollama_keep_alive,
         "options": {
-            "temperature": 0.7,
+            "temperature": 0.6,
+            "num_ctx": 2048,
+            "num_predict": 256,
         },
     }
 
+    timeout = httpx.Timeout(settings.ollama_timeout_seconds, connect=10.0)
     try:
-        async with httpx.AsyncClient(
-            timeout=httpx.Timeout(180.0, connect=10.0)
-        ) as client:
+        async with httpx.AsyncClient(timeout=timeout) as client:
             response = await client.post(
-                OLLAMA_URL,
+                f"{settings.ollama_base_url}/api/chat",
                 json=payload,
             )
-
             response.raise_for_status()
             result = response.json()
-
     except httpx.ConnectError as exc:
         raise RuntimeError(
-            "Cannot connect to Ollama. Please make sure Ollama is running."
+            "Cannot connect to Ollama. Start the Ollama application and try again."
         ) from exc
-
     except httpx.TimeoutException as exc:
         raise RuntimeError(
-            "The local AI took too long to respond. Please try again."
+            "The local AI took too long to respond. Try a shorter question."
         ) from exc
-
     except httpx.HTTPStatusError as exc:
         raise RuntimeError(
-            f"Ollama returned an error: {exc.response.text[:300]}"
+            f"Ollama returned HTTP {exc.response.status_code}. Check the local model."
         ) from exc
 
-    assistant_message = result.get("message", {}).get("content", "")
-
-    if not assistant_message.strip():
+    answer = result.get("message", {}).get("content", "")
+    if not isinstance(answer, str) or not answer.strip():
         raise RuntimeError("Ollama returned an empty response.")
-
-    return assistant_message.strip()
+    return answer.strip()
