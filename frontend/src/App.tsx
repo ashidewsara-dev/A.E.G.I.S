@@ -1,13 +1,27 @@
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import "./App.css";
 
 type Mode = "local" | "online" | "hybrid";
-type AssistantState = "STANDBY" | "LISTENING" | "THINKING" | "SPEAKING" | "ERROR";
+
+type AssistantState =
+  | "STANDBY"
+  | "LISTENING"
+  | "THINKING"
+  | "SPEAKING"
+  | "ERROR";
 
 type Message = {
   role: "user" | "assistant";
   content: string;
+};
+
+type Conversation = {
+  id: string;
+  title: string;
+  created_at: string;
+  updated_at: string;
+  message_count: number;
 };
 
 type SpeechRecognitionAlternative = {
@@ -19,10 +33,8 @@ type SpeechRecognitionResult = {
   isFinal: boolean;
 };
 
-type SpeechRecognitionResults = ArrayLike<SpeechRecognitionResult>;
-
 type SpeechRecognitionEvent = {
-  results: SpeechRecognitionResults;
+  results: ArrayLike<SpeechRecognitionResult>;
   resultIndex: number;
 };
 
@@ -42,38 +54,77 @@ type SpeechWindow = Window & {
   webkitSpeechRecognition?: new () => SpeechRecognitionInstance;
 };
 
-const API_URL = "http://127.0.0.1:8000/api/chat/";
+const API_BASE_URL = (import.meta.env.VITE_API_URL || "http://127.0.0.1:8000").replace(/\/+$/, "");
+const API_URL = `${API_BASE_URL}/api/chat/`;
+const HISTORY_URL = `${API_BASE_URL}/api/chat/conversations`;
+const STORAGE_KEY = "aegis_conversation_id";
 
 function App() {
-  const [mode, setMode] = useState<Mode>("local");
+  // ------------------------------------------
+  // APPLICATION STATE
+  // ------------------------------------------
+
+  const [mode, setMode] = useState<Mode>("hybrid");
+
   const [message, setMessage] = useState("");
+
+  const [conversationId, setConversationId] = useState<string | null>(() => {
+    try {
+      return localStorage.getItem(STORAGE_KEY);
+    } catch {
+      return null;
+    }
+  });
+
   const [messages, setMessages] = useState<Message[]>([
     {
       role: "assistant",
       content:
-        "A.E.G.I.S. systems online. Local intelligence core connected. Awaiting your instructions, Commander.",
+        "Hello, Commander. I'm A.E.G.I.S. Your personal AI assistant is ready. How can I help you today?",
     },
   ]);
 
+  const [conversations, setConversations] = useState<Conversation[]>([]);
+
   const [assistantState, setAssistantState] =
     useState<AssistantState>("STANDBY");
+
   const [loading, setLoading] = useState(false);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState("");
+
   const [listening, setListening] = useState(false);
   const [handsFree, setHandsFree] = useState(false);
+
   const [voiceLevel, setVoiceLevel] = useState(0);
   const [interimTranscript, setInterimTranscript] = useState("");
+
   const [provider, setProvider] = useState("ollama");
   const [clock, setClock] = useState(new Date());
 
+  // ------------------------------------------
+  // REFERENCES
+  // ------------------------------------------
+
   const messagesEndRef = useRef<HTMLDivElement>(null);
-  const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
+
+  const recognitionRef =
+    useRef<SpeechRecognitionInstance | null>(null);
+
   const audioContextRef = useRef<AudioContext | null>(null);
   const audioStreamRef = useRef<MediaStream | null>(null);
+
   const animationFrameRef = useRef<number | null>(null);
+  const restartTimerRef = useRef<number | null>(null);
+
   const handsFreeRef = useRef(false);
   const loadingRef = useRef(false);
+  const manualStopRef = useRef(false);
 
-  // Live clock
+  // ------------------------------------------
+  // CLOCK
+  // ------------------------------------------
+
   useEffect(() => {
     const timer = window.setInterval(() => {
       setClock(new Date());
@@ -82,7 +133,10 @@ function App() {
     return () => window.clearInterval(timer);
   }, []);
 
-  // Automatically scroll to the latest conversation
+  // ------------------------------------------
+  // SCROLL TO LATEST MESSAGE
+  // ------------------------------------------
+
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({
       behavior: "smooth",
@@ -90,24 +144,221 @@ function App() {
     });
   }, [messages, loading]);
 
-  // Release microphone and speech resources when leaving the page
+  // ------------------------------------------
+  // CONVERSATION HISTORY
+  // ------------------------------------------
+
+  const loadConversations = useCallback(async () => {
+    try {
+      setHistoryLoading(true);
+      setHistoryError("");
+
+      const response = await fetch(`${HISTORY_URL}?limit=50`);
+
+      if (!response.ok) {
+        throw new Error("Unable to load conversation history.");
+      }
+
+      const data = await response.json();
+
+      setConversations(
+        Array.isArray(data.conversations)
+          ? data.conversations
+          : []
+      );
+    } catch (error) {
+      console.error("History error:", error);
+      setHistoryError("Could not load conversations.");
+    } finally {
+      setHistoryLoading(false);
+    }
+  }, []);
+
+  // ------------------------------------------
+  // OPEN SAVED CONVERSATION
+  // ------------------------------------------
+
+  const openConversation = useCallback(async (id: string) => {
+    try {
+      setHistoryError("");
+
+      const response = await fetch(
+        `${HISTORY_URL}/${encodeURIComponent(id)}/messages`
+      );
+
+      if (!response.ok) {
+        throw new Error("Unable to open conversation.");
+      }
+
+      const data = await response.json();
+
+      const restoredMessages: Message[] = (
+        Array.isArray(data.messages) ? data.messages : []
+      )
+        .filter(
+          (item: { role: string; content: string }) =>
+            ["user", "assistant"].includes(item.role) &&
+            typeof item.content === "string"
+        )
+        .map(
+          (item: { role: "user" | "assistant"; content: string }) => ({
+            role: item.role,
+            content: item.content,
+          })
+        );
+
+      setMessages(
+        restoredMessages.length
+          ? restoredMessages
+          : [{
+              role: "assistant",
+              content: "This conversation is empty.",
+            }]
+      );
+
+      setConversationId(id);
+
+      try {
+        localStorage.setItem(STORAGE_KEY, id);
+      } catch (error) {
+        console.warn("Unable to save conversation ID:", error);
+      }
+
+      setMessage("");
+      setAssistantState("STANDBY");
+    } catch (error) {
+      console.error("Conversation retrieval error:", error);
+      setHistoryError("Could not open this conversation.");
+    }
+  }, []);
+
+  // ------------------------------------------
+  // NEW CONVERSATION
+  // ------------------------------------------
+
+  const startNewConversation = () => {
+    setConversationId(null);
+
+    try {
+      localStorage.removeItem(STORAGE_KEY);
+    } catch (error) {
+      console.warn("Could not clear conversation ID:", error);
+    }
+
+    setMessages([
+      {
+        role: "assistant",
+        content:
+          "A new conversation is ready, Commander. What would you like to talk about?",
+      },
+    ]);
+
+    setMessage("");
+    setAssistantState("STANDBY");
+  };
+
+  // ------------------------------------------
+  // DELETE CONVERSATION
+  // ------------------------------------------
+
+  const deleteConversation = async (id: string) => {
+    const confirmed = window.confirm(
+      "Are you sure you want to delete this conversation?"
+    );
+
+    if (!confirmed) return;
+
+    try {
+      const response = await fetch(
+        `${HISTORY_URL}/${encodeURIComponent(id)}`,
+        { method: "DELETE" }
+      );
+
+      if (!response.ok) {
+        throw new Error("Unable to delete conversation.");
+      }
+
+      if (conversationId === id) {
+        startNewConversation();
+      }
+
+      await loadConversations();
+    } catch (error) {
+      console.error("Delete error:", error);
+      setHistoryError("Could not delete this conversation.");
+    }
+  };
+
+  // ------------------------------------------
+  // FORMAT DATE
+  // ------------------------------------------
+
+  const formatDate = (value: string) => {
+    const date = new Date(value);
+
+    if (Number.isNaN(date.getTime())) {
+      return "";
+    }
+
+    return date.toLocaleString([], {
+      month: "short",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  };
+
+  // ------------------------------------------
+  // RESTORE ACTIVE CONVERSATION
+  // ------------------------------------------
+
+  useEffect(() => {
+    void loadConversations();
+
+    try {
+      const savedId = localStorage.getItem(STORAGE_KEY);
+
+      if (savedId) {
+        void openConversation(savedId);
+      }
+    } catch (error) {
+      console.warn("Unable to restore conversation:", error);
+    }
+  }, [loadConversations, openConversation]);
+
+  // ------------------------------------------
+  // CLEANUP
+  // ------------------------------------------
+
   useEffect(() => {
     return () => {
       recognitionRef.current?.stop();
       window.speechSynthesis?.cancel();
 
+      if (restartTimerRef.current !== null) {
+        window.clearTimeout(restartTimerRef.current);
+      }
+
       if (animationFrameRef.current !== null) {
         window.cancelAnimationFrame(animationFrameRef.current);
       }
 
-      audioStreamRef.current?.getTracks().forEach((track) => track.stop());
+      audioStreamRef.current?.getTracks().forEach((track) => {
+        track.stop();
+      });
 
-      if (audioContextRef.current &&
-          audioContextRef.current.state !== "closed") {
+      if (
+        audioContextRef.current &&
+        audioContextRef.current.state !== "closed"
+      ) {
         void audioContextRef.current.close();
       }
     };
   }, []);
+
+  // ------------------------------------------
+  // AUDIO VISUALIZER
+  // ------------------------------------------
 
   const stopAudioMeter = () => {
     if (animationFrameRef.current !== null) {
@@ -115,7 +366,10 @@ function App() {
       animationFrameRef.current = null;
     }
 
-    audioStreamRef.current?.getTracks().forEach((track) => track.stop());
+    audioStreamRef.current?.getTracks().forEach((track) => {
+      track.stop();
+    });
+
     audioStreamRef.current = null;
 
     if (
@@ -129,7 +383,6 @@ function App() {
     setVoiceLevel(0);
   };
 
-  // Read actual microphone volume for the live voice visualizer
   const startAudioMeter = async () => {
     try {
       if (!navigator.mediaDevices?.getUserMedia) return;
@@ -166,9 +419,7 @@ function App() {
         }
 
         const rms = Math.sqrt(sum / data.length);
-        const level = Math.min(100, Math.round(rms * 180));
-
-        setVoiceLevel(level);
+        setVoiceLevel(Math.min(100, Math.round(rms * 180)));
 
         animationFrameRef.current =
           window.requestAnimationFrame(updateMeter);
@@ -176,15 +427,50 @@ function App() {
 
       updateMeter();
     } catch (error) {
-      console.warn("Live audio meter unavailable:", error);
-      // Speech recognition can still work without the visual meter.
+      console.warn("Audio visualizer unavailable:", error);
     }
   };
 
-  // Text-to-speech response
+  // ------------------------------------------
+  // HANDS-FREE RESTART
+  // ------------------------------------------
+
+  const clearRestartTimer = () => {
+    if (restartTimerRef.current !== null) {
+      window.clearTimeout(restartTimerRef.current);
+      restartTimerRef.current = null;
+    }
+  };
+
+  const scheduleHandsFreeRestart = (delay = 700) => {
+    clearRestartTimer();
+
+    restartTimerRef.current = window.setTimeout(() => {
+      restartTimerRef.current = null;
+
+      if (
+        handsFreeRef.current &&
+        !manualStopRef.current &&
+        !loadingRef.current &&
+        !recognitionRef.current
+      ) {
+        void startListening();
+      }
+    }, delay);
+  };
+
+  // ------------------------------------------
+  // TEXT TO SPEECH
+  // ------------------------------------------
+
   const speakResponse = (text: string) => {
     if (!("speechSynthesis" in window)) {
-      setAssistantState("STANDBY");
+      if (handsFreeRef.current) {
+        scheduleHandsFreeRestart();
+      } else {
+        setAssistantState("STANDBY");
+      }
+
       return;
     }
 
@@ -199,16 +485,16 @@ function App() {
 
     const voices = window.speechSynthesis.getVoices();
 
-    const preferredVoice = voices.find((voice) =>
-      /david|mark|guy|daniel|james|alex|tom/i.test(voice.name)
-    );
+    const selectedVoice =
+      voices.find((voice) =>
+        /david|mark|guy|daniel|james|alex|tom/i.test(voice.name)
+      ) ??
+      voices.find((voice) =>
+        voice.lang.toLowerCase().startsWith("en")
+      );
 
-    const englishVoice = voices.find((voice) =>
-      voice.lang.toLowerCase().startsWith("en")
-    );
-
-    if (preferredVoice ?? englishVoice) {
-      utterance.voice = preferredVoice ?? englishVoice!;
+    if (selectedVoice) {
+      utterance.voice = selectedVoice;
     }
 
     utterance.onstart = () => {
@@ -217,43 +503,48 @@ function App() {
 
     utterance.onend = () => {
       if (handsFreeRef.current) {
-        window.setTimeout(() => {
-          if (handsFreeRef.current && !loadingRef.current) {
-            void startListening();
-          }
-        }, 500);
+        scheduleHandsFreeRestart();
       } else {
         setAssistantState("STANDBY");
       }
     };
 
     utterance.onerror = () => {
-      setAssistantState("STANDBY");
+      if (handsFreeRef.current) {
+        scheduleHandsFreeRestart();
+      } else {
+        setAssistantState("STANDBY");
+      }
     };
 
     setAssistantState("SPEAKING");
     window.speechSynthesis.speak(utterance);
   };
 
-  // Send messages to the existing FastAPI backend
+  // ------------------------------------------
+  // SEND MESSAGE TO FASTAPI + SQLITE
+  // ------------------------------------------
+
   const sendMessage = async (voiceMessage?: string) => {
     const text = (voiceMessage ?? message).trim();
 
     if (!text || loadingRef.current) return;
 
     loadingRef.current = true;
+
     setLoading(true);
+    setAssistantState("THINKING");
     setInterimTranscript("");
+
     setMessages((previous) => [
       ...previous,
       { role: "user", content: text },
     ]);
 
     setMessage("");
-    setAssistantState("THINKING");
 
     try {
-      const response = await fetch(API_URL, {
+      let response = await fetch(API_URL, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -261,19 +552,53 @@ function App() {
         body: JSON.stringify({
           message: text,
           mode,
+          conversation_id: conversationId,
         }),
       });
 
+      // Start a new session if the saved ID no longer exists.
+      if (response.status === 404 && conversationId) {
+        setConversationId(null);
+
+        try {
+          localStorage.removeItem(STORAGE_KEY);
+        } catch (error) {
+          console.warn("Unable to clear saved ID:", error);
+        }
+
+        response = await fetch(API_URL, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            message: text,
+            mode,
+            conversation_id: null,
+          }),
+        });
+      }
+
       if (!response.ok) {
-        throw new Error(`Backend request failed: ${response.status}`);
+        throw new Error(`Backend error: ${response.status}`);
       }
 
       const data = await response.json();
 
+      if (typeof data.conversation_id === "string") {
+        setConversationId(data.conversation_id);
+
+        try {
+          localStorage.setItem(STORAGE_KEY, data.conversation_id);
+        } catch (error) {
+          console.warn("Unable to save conversation ID:", error);
+        }
+      }
+
       const reply =
         typeof data.assistant_response === "string"
           ? data.assistant_response
-          : "I received an empty response from my intelligence engine.";
+          : "I received an empty response from my AI engine.";
 
       setProvider(data.provider ?? "unknown");
 
@@ -282,16 +607,19 @@ function App() {
         { role: "assistant", content: reply },
       ]);
 
+      void loadConversations();
+
       speakResponse(reply);
     } catch (error) {
-      console.error("A.E.G.I.S. backend error:", error);
-
-      const errorMessage =
-        "I cannot connect to my backend. Please check whether the A.E.G.I.S. server is running.";
+      console.error("A.E.G.I.S. connection error:", error);
 
       setMessages((previous) => [
         ...previous,
-        { role: "assistant", content: errorMessage },
+        {
+          role: "assistant",
+          content:
+            "I cannot connect to my backend. Please check whether the A.E.G.I.S. server is running.",
+        },
       ]);
 
       setAssistantState("ERROR");
@@ -301,8 +629,11 @@ function App() {
     }
   };
 
-  // Start a microphone session
-  const startListening = async () => {
+  // ------------------------------------------
+  // SPEECH RECOGNITION
+  // ------------------------------------------
+
+  const startListening = () => {
     if (recognitionRef.current || loadingRef.current) return;
 
     const speechWindow = window as SpeechWindow;
@@ -312,19 +643,22 @@ function App() {
       speechWindow.webkitSpeechRecognition;
 
     if (!SpeechRecognitionClass) {
-      alert(
+      window.alert(
         "Speech recognition is not supported. Please use Google Chrome."
       );
       return;
     }
 
     const recognition = new SpeechRecognitionClass();
+    let submitted = false;
 
     recognitionRef.current = recognition;
 
     recognition.lang = "en-US";
     recognition.continuous = true;
     recognition.interimResults = true;
+
+    manualStopRef.current = false;
 
     setListening(true);
     setAssistantState("LISTENING");
@@ -353,7 +687,8 @@ function App() {
 
       setInterimTranscript(interim.trim());
 
-      if (finalTranscript.trim()) {
+      if (finalTranscript.trim() && !submitted) {
+        submitted = true;
         recognition.stop();
         void sendMessage(finalTranscript.trim());
       }
@@ -362,7 +697,10 @@ function App() {
     recognition.onerror = (event) => {
       console.error("Speech recognition error:", event.error);
 
-      if (event.error !== "no-speech") {
+      if (
+        event.error !== "no-speech" &&
+        event.error !== "aborted"
+      ) {
         setAssistantState("ERROR");
       }
     };
@@ -378,12 +716,21 @@ function App() {
       setAssistantState((current) =>
         current === "LISTENING" ? "STANDBY" : current
       );
+
+      if (
+        handsFreeRef.current &&
+        !manualStopRef.current &&
+        !loadingRef.current
+      ) {
+        scheduleHandsFreeRestart(800);
+      }
     };
 
     try {
       recognition.start();
     } catch (error) {
-      console.error("Microphone start error:", error);
+      console.error("Microphone error:", error);
+
       recognitionRef.current = null;
       setListening(false);
       stopAudioMeter();
@@ -391,18 +738,33 @@ function App() {
     }
   };
 
+  // ------------------------------------------
+  // STOP LISTENING
+  // ------------------------------------------
+
   const stopListening = () => {
+    manualStopRef.current = true;
+
+    // Manual microphone stop also turns off hands-free mode.
+    handsFreeRef.current = false;
+    setHandsFree(false);
+
+    clearRestartTimer();
+
     recognitionRef.current?.stop();
     recognitionRef.current = null;
 
     setListening(false);
     setInterimTranscript("");
-    stopAudioMeter();
 
+    stopAudioMeter();
     setAssistantState("STANDBY");
   };
 
-  // Hands-free mode automatically listens again after spoken replies
+  // ------------------------------------------
+  // HANDS-FREE CONTROL
+  // ------------------------------------------
+
   const toggleHandsFree = () => {
     const nextState = !handsFreeRef.current;
 
@@ -410,34 +772,49 @@ function App() {
     setHandsFree(nextState);
 
     if (nextState) {
+      manualStopRef.current = false;
+
       if (!recognitionRef.current && !loadingRef.current) {
         void startListening();
       }
-    } else if (recognitionRef.current) {
-      stopListening();
+    } else {
+      manualStopRef.current = true;
+      clearRestartTimer();
+
+      if (recognitionRef.current) {
+        recognitionRef.current.stop();
+        recognitionRef.current = null;
+      }
+
+      setListening(false);
+      stopAudioMeter();
+      setAssistantState("STANDBY");
     }
   };
+
+  // ------------------------------------------
+  // GREETING
+  // ------------------------------------------
 
   const getGreeting = () => {
     const hour = clock.getHours();
 
     if (hour < 12) return "Good morning";
     if (hour < 17) return "Good afternoon";
+
     return "Good evening";
   };
 
-  const statusLabel: Record<AssistantState, string> = {
-    STANDBY: "SYSTEM STANDBY",
-    LISTENING: "LISTENING",
-    THINKING: "PROCESSING REQUEST",
-    SPEAKING: "VOICE OUTPUT ACTIVE",
-    ERROR: "SYSTEM ERROR",
+  const statusText: Record<AssistantState, string> = {
+    STANDBY: "Ready when you are",
+    LISTENING: "I'm listening...",
+    THINKING: "Thinking about your request...",
+    SPEAKING: "Speaking to you...",
+    ERROR: "Connection problem",
   };
 
-  const isActive =
-    assistantState === "LISTENING" ||
-    assistantState === "THINKING" ||
-    assistantState === "SPEAKING";
+  const currentConversation =
+    conversations.find((item) => item.id === conversationId);
 
   const voiceBars = Array.from({ length: 40 }, (_, index) => {
     const variation =
@@ -456,13 +833,18 @@ function App() {
     };
   });
 
+  // ==========================================
+  // FRIENDLY DASHBOARD
+  // ==========================================
+
   return (
-    <main className="app-shell">
+    <main className="app-shell friendly-dashboard">
       <div className="background-grid" />
       <div className="ambient-glow glow-one" />
       <div className="ambient-glow glow-two" />
 
-      {/* TOP SYSTEM BAR */}
+      {/* SIMPLE HEADER */}
+
       <header className="topbar">
         <div className="brand">
           <div className="brand-symbol">
@@ -471,83 +853,139 @@ function App() {
 
           <div className="brand-details">
             <h1>A.E.G.I.S.</h1>
-            <span>ARTIFICIALLY ENHANCED INTELLIGENCE</span>
+            <span>YOUR PERSONAL AI ASSISTANT</span>
           </div>
-        </div>
-
-        <div className="topbar-center">
-          <span className="topbar-line" />
-          <span>PERSONAL INTELLIGENCE SYSTEM</span>
-          <span className="topbar-line" />
         </div>
 
         <div className="topbar-right">
           <div className={`system-pill ${assistantState.toLowerCase()}`}>
             <span className="status-light" />
-            {statusLabel[assistantState]}
+            {statusText[assistantState]}
           </div>
 
           <div className="system-clock">
             {clock.toLocaleTimeString([], {
               hour: "2-digit",
               minute: "2-digit",
-              second: "2-digit",
             })}
           </div>
         </div>
       </header>
 
-      <div className="dashboard-layout">
-        {/* LEFT NAVIGATION */}
-        <aside className="sidebar">
-          <div className="sidebar-heading">COMMAND</div>
+      <div className="dashboard-layout friendly-layout">
 
-          <button className="nav-item active">
-            <span className="nav-icon">◈</span>
-            <span>Overview</span>
-          </button>
+        {/* LEFT: RECENT CONVERSATIONS */}
 
-          <button className="nav-item">
-            <span className="nav-icon">◎</span>
-            <span>AI Assistant</span>
-          </button>
+        <aside className="sidebar friendly-sidebar">
+          <div className="memory-welcome">
+            <span className="sidebar-heading">YOUR WORKSPACE</span>
 
-          <button className="nav-item">
-            <span className="nav-icon">⌘</span>
-            <span>Automation</span>
-          </button>
+            <button
+              type="button"
+              className="new-chat-button"
+              onClick={startNewConversation}
+            >
+              <span>＋</span>
+              New conversation
+            </button>
+          </div>
 
-          <button className="nav-item">
-            <span className="nav-icon">◷</span>
-            <span>Memory</span>
-          </button>
+          <div className="memory-section">
+            <div className="memory-section-header">
+              <span>RECENT CONVERSATIONS</span>
 
-          <button className="nav-item">
-            <span className="nav-icon">⚙</span>
-            <span>Settings</span>
-          </button>
+              <button
+                type="button"
+                title="Refresh conversations"
+                onClick={() => void loadConversations()}
+                aria-label="Refresh conversations"
+              >
+                ↻
+              </button>
+            </div>
 
-          <div className="sidebar-bottom">
+            <div className="memory-list">
+              {historyLoading && (
+                <p className="memory-empty">Loading conversations...</p>
+              )}
+
+              {!historyLoading && conversations.length === 0 && (
+                <p className="memory-empty">
+                  Your conversations will appear here.
+                </p>
+              )}
+
+              {conversations.map((conversation) => (
+                <div
+                  key={conversation.id}
+                  className={`memory-item ${
+                    conversationId === conversation.id
+                      ? "selected"
+                      : ""
+                  }`}
+                >
+                  <button
+                    type="button"
+                    className="memory-open"
+                    onClick={() =>
+                      void openConversation(conversation.id)
+                    }
+                    title={conversation.title}
+                  >
+                    <span className="memory-title">
+                      {conversation.title}
+                    </span>
+
+                    <small>
+                      {formatDate(conversation.updated_at)}
+                      {" · "}
+                      {conversation.message_count} messages
+                    </small>
+                  </button>
+
+                  <button
+                    type="button"
+                    className="memory-delete"
+                    onClick={() =>
+                      void deleteConversation(conversation.id)
+                    }
+                    title="Delete conversation"
+                    aria-label={`Delete ${conversation.title}`}
+                  >
+                    ×
+                  </button>
+                </div>
+              ))}
+            </div>
+
+            {historyError && (
+              <p className="memory-error">{historyError}</p>
+            )}
+          </div>
+
+          <div className="sidebar-bottom friendly-sidebar-bottom">
             <div className="connection-indicator">
               <span className="status-light" />
-              LOCAL CORE CONNECTED
+              LOCAL AI AVAILABLE
             </div>
 
             <div className="sidebar-version">
-              A.E.G.I.S. BUILD 1.0.0
-              <br />
-              HYBRID ARCHITECTURE
+              A.E.G.I.S. VERSION 1.0.0
             </div>
           </div>
         </aside>
 
-        {/* MAIN DASHBOARD */}
-        <section className="main-content">
-          <div className="welcome-section">
+        {/* CENTER: ASSISTANT WORKSPACE */}
+
+        <section className="main-content friendly-main">
+
+          {/* WELCOME */}
+
+          <div className="welcome-section friendly-welcome">
             <div>
               <span className="eyebrow">
                 <span className="eyebrow-line" />
-                PERSONAL AI COMMAND CENTER
+                YOUR PERSONAL ASSISTANT
               </span>
 
               <h2>
@@ -555,78 +993,117 @@ function App() {
               </h2>
 
               <p>
-                Your intelligence system is ready. What shall we accomplish today?
+                What can I help you with today?
               </p>
-            </div>
-
-            <div className="welcome-meta">
-              <span>NEURAL NETWORK</span>
-              <strong>OPERATIONAL</strong>
             </div>
           </div>
 
-          {/* LIVE AI CORE */}
+          {/* USEFUL STATUS CARDS */}
+
+          <div className="workspace-summary">
+            <div className="summary-card">
+              <div className="summary-icon">
+                <span>✧</span>
+              </div>
+              <div>
+                <span>AI ASSISTANT</span>
+                <strong>Qwen 2.5 · 3B</strong>
+                <small>Local intelligence</small>
+              </div>
+            </div>
+
+            <div className="summary-card">
+              <div className="summary-icon">
+                <span>◖</span>
+              </div>
+              <div>
+                <span>VOICE INTERACTION</span>
+                <strong>
+                  {listening ? "Listening" :
+                    assistantState === "SPEAKING" ? "Speaking" : "Ready"}
+                </strong>
+                <small>Speech input and output</small>
+              </div>
+            </div>
+
+            <div className="summary-card">
+              <div className="summary-icon">
+                <span>▤</span>
+              </div>
+              <div>
+                <span>CONVERSATION MEMORY</span>
+                <strong>
+                  {conversations.length} saved chats
+                </strong>
+                <small>Stored on this laptop</small>
+              </div>
+            </div>
+          </div>
+
+          {/* LIVE NEURAL CORE — ORIGINAL VISUAL FOCUS */}
+
           <section
             className={`command-center state-${assistantState.toLowerCase()}`}
           >
             <div className="command-label">
-              <span>01 / NEURAL CORE</span>
-              <span className="core-id">AEGIS-CORE-001</span>
+              <span>YOUR A.E.G.I.S. ASSISTANT</span>
+
+              <span className="core-id">
+                {provider === "ollama" ? "LOCAL AI CONNECTED" : provider.toUpperCase()}
+              </span>
             </div>
 
             <div className="core-visual">
-              <div className={`core-orb state-${assistantState.toLowerCase()}`}>
+              <div
+                className={`core-orb state-${assistantState.toLowerCase()}`}
+              >
                 <div className="orb-outer-ring" />
                 <div className="orb-mid-ring" />
                 <div className="orb-inner-ring" />
                 <div className="orb-particles" />
+
                 <div className="orb-center">
                   <span>A</span>
                 </div>
+
                 <div className="orb-crosshair crosshair-one" />
                 <div className="orb-crosshair crosshair-two" />
-              </div>
-
-              <div className="core-readout readout-left">
-                <span>CORE TEMP</span>
-                <strong>OPTIMAL</strong>
-              </div>
-
-              <div className="core-readout readout-right">
-                <span>AI ENGINE</span>
-                <strong>QWEN 2.5</strong>
               </div>
             </div>
 
             <div className="core-state">
               <div className="core-state-title">
                 <span className="live-dot" />
-                {statusLabel[assistantState]}
+                {statusText[assistantState].toUpperCase()}
               </div>
 
               <p>
                 {assistantState === "LISTENING"
-                  ? "A.E.G.I.S. is listening to your voice..."
+                  ? "Go ahead, I'm listening to you."
                   : assistantState === "THINKING"
-                    ? "Processing your request through the local intelligence engine..."
+                    ? "Let me think about that..."
                     : assistantState === "SPEAKING"
-                      ? "A.E.G.I.S. is delivering its response..."
+                      ? "Here's what I have for you."
                       : assistantState === "ERROR"
-                        ? "An issue occurred. Check the system connection."
-                        : "All systems ready. Awaiting your command."}
+                        ? "Please check your backend connection."
+                        : "I'm here whenever you need me."}
               </p>
             </div>
 
-            {/* LIVE AUDIO WAVEFORM */}
-            <div className={`voice-visualizer ${assistantState.toLowerCase()}`}>
+            {/* LIVE VOICE WAVEFORM */}
+
+            <div
+              className={`voice-visualizer ${assistantState.toLowerCase()}`}
+            >
               <div className="wave-label">
-                <span>VOICE FREQUENCY MONITOR</span>
+                <span>LIVE VOICE ACTIVITY</span>
+
                 <span>
                   {assistantState === "LISTENING"
-                    ? `INPUT ${voiceLevel}%`
+                    ? `YOUR VOICE · ${voiceLevel}%`
                     : assistantState === "SPEAKING"
-                      ? "OUTPUT ACTIVE"
-                      : "SIGNAL IDLE"}
+                      ? "A.E.G.I.S. VOICE"
+                      : "VOICE READY"}
                 </span>
               </div>
 
@@ -650,28 +1127,32 @@ function App() {
                 {interimTranscript
                   ? `YOU: ${interimTranscript}`
                   : assistantState === "LISTENING"
-                    ? "Speak now. Your voice will appear here..."
+                    ? "Speak now..."
                     : assistantState === "SPEAKING"
-                      ? "VOICE RESPONSE IN PROGRESS"
-                      : "VOICE CHANNEL READY"}
+                      ? "A.E.G.I.S. is responding..."
+                      : "Your voice assistant is ready."}
               </div>
             </div>
 
-            {/* VOICE CONTROLS */}
+            {/* SIMPLE VOICE CONTROLS */}
+
             <div className="voice-controls">
               <button
                 className={`primary-voice-button ${
                   listening ? "recording" : ""
                 }`}
                 onClick={() =>
-                  listening ? stopListening() : void startListening()
+                  listening
+                    ? stopListening()
+                    : startListening()
                 }
                 disabled={loading}
               >
                 <span className="mic-symbol">
                   {listening ? "■" : "🎙"}
                 </span>
-                {listening ? "STOP LISTENING" : "ACTIVATE MICROPHONE"}
+
+                {listening ? "STOP LISTENING" : "TALK TO A.E.G.I.S."}
               </button>
 
               <button
@@ -679,7 +1160,6 @@ function App() {
                   handsFree ? "enabled" : ""
                 }`}
                 onClick={toggleHandsFree}
-                disabled={loading && !handsFree}
               >
                 <span className="handsfree-indicator" />
                 HANDS-FREE {handsFree ? "ON" : "OFF"}
@@ -687,16 +1167,21 @@ function App() {
             </div>
           </section>
 
-          {/* COMMUNICATION CHANNEL */}
-          <section className="chat-panel">
+          {/* CHAT */}
+
+          <section className="chat-panel friendly-chat">
             <div className="chat-header">
               <div>
-                <span className="eyebrow">02 / COMMUNICATION</span>
-                <h3>Command Interface</h3>
+                <span className="eyebrow">LET'S TALK</span>
+
+                <h3>
+                  {currentConversation?.title || "Your conversation"}
+                </h3>
               </div>
 
               <div className="mode-control">
                 <span>AI MODE</span>
+
                 <select
                   value={mode}
                   onChange={(event) =>
@@ -704,7 +1189,7 @@ function App() {
                   }
                   aria-label="AI mode"
                 >
-                  <option value="local">LOCAL</option>
+                  <option value="local">LOCAL AI</option>
                   <option value="hybrid">HYBRID</option>
                   <option value="online">ONLINE</option>
                 </select>
@@ -723,8 +1208,9 @@ function App() {
 
                   <div className="message-content">
                     <span className="message-label">
-                      {item.role === "assistant" ? "A.E.G.I.S." : "COMMANDER"}
+                      {item.role === "assistant" ? "A.E.G.I.S." : "YOU"}
                     </span>
+
                     <p>{item.content}</p>
                   </div>
                 </div>
@@ -733,10 +1219,11 @@ function App() {
               {loading && (
                 <div className="message-row assistant">
                   <div className="message-avatar">A</div>
+
                   <div className="message-content">
                     <span className="message-label">A.E.G.I.S.</span>
                     <p className="thinking-text">
-                      Processing <span>•••</span>
+                      Thinking <span>•••</span>
                     </p>
                   </div>
                 </div>
@@ -757,7 +1244,7 @@ function App() {
               <input
                 value={message}
                 onChange={(event) => setMessage(event.target.value)}
-                placeholder="Enter a command or ask A.E.G.I.S. anything..."
+                placeholder="Ask A.E.G.I.S. anything..."
                 aria-label="Message"
               />
 
@@ -766,125 +1253,27 @@ function App() {
                 className="send-button"
                 disabled={loading || !message.trim()}
               >
-                {loading ? "..." : "TRANSMIT ↗"}
+                {loading ? "..." : "SEND ↗"}
               </button>
             </form>
 
-            <div className="chat-footer">
-              <span>SECURE LOCAL CHANNEL</span>
-              <span>ENGINE: {provider.toUpperCase()}</span>
-              <span>ENCRYPTED SESSION</span>
+            <div className="friendly-chat-footer">
+              <span>
+                {conversationId
+                  ? "CONVERSATION SAVED"
+                  : "NEW CONVERSATION"}
+              </span>
+
+              <span>
+                {provider.toUpperCase()} AI
+              </span>
             </div>
           </section>
 
           <footer className="main-footer">
-            A.E.G.I.S. · ARTIFICIALLY ENHANCED GUIDANCE AND INTELLIGENT SUPPORT
+            A.E.G.I.S. · YOUR PERSONAL INTELLIGENT ASSISTANT
           </footer>
         </section>
-
-        {/* RIGHT SYSTEM PANEL */}
-        <aside className="right-panel">
-          <div className="panel-section-title">
-            SYSTEM MONITOR
-            <span>LIVE</span>
-          </div>
-
-          <div className="system-card">
-            <div className="card-topline">
-              <span>INTELLIGENCE CORE</span>
-              <span className="status-light" />
-            </div>
-
-            <div className="model-icon">◈</div>
-            <h3>QWEN 2.5</h3>
-            <p>3B PARAMETER MODEL</p>
-
-            <div className="card-divider" />
-
-            <div className="system-detail">
-              <span>AI PROVIDER</span>
-              <strong>OLLAMA</strong>
-            </div>
-            <div className="system-detail">
-              <span>EXECUTION</span>
-              <strong>LOCAL</strong>
-            </div>
-            <div className="system-detail">
-              <span>CONNECTION</span>
-              <strong className="connected-text">CONNECTED</strong>
-            </div>
-          </div>
-
-          <div className="system-card voice-card">
-            <div className="card-topline">
-              <span>VOICE INTERFACE</span>
-              <span className={`mini-status ${listening ? "active" : ""}`} />
-            </div>
-
-            <div className="voice-detail">
-              <span>MICROPHONE</span>
-              <strong>{listening ? "ACTIVE" : "STANDBY"}</strong>
-            </div>
-
-            <div className="voice-detail">
-              <span>VOICE OUTPUT</span>
-              <strong>
-                {assistantState === "SPEAKING" ? "ACTIVE" : "READY"}
-              </strong>
-            </div>
-
-            <div className="voice-detail">
-              <span>HANDS-FREE</span>
-              <strong>{handsFree ? "ENABLED" : "DISABLED"}</strong>
-            </div>
-
-            <div className="mini-wave">
-              {Array.from({ length: 18 }, (_, index) => (
-                <span
-                  key={index}
-                  className={
-                    assistantState === "LISTENING" ||
-                    assistantState === "SPEAKING"
-                      ? "active"
-                      : ""
-                  }
-                  style={{
-                    animationDelay: `${index * 0.04}s`,
-                  }}
-                />
-              ))}
-            </div>
-          </div>
-
-          <div className="system-card activity-card">
-            <div className="card-topline">
-              <span>SESSION ACTIVITY</span>
-            </div>
-
-            <div className="activity-number">
-              {messages.filter((item) => item.role === "user").length}
-            </div>
-            <p>COMMANDS SENT</p>
-
-            <div className="card-divider" />
-
-            <div className="activity-state">
-              <span className="status-light" />
-              {loading
-                ? "PROCESSING COMMAND"
-                : listening
-                  ? "RECEIVING AUDIO"
-                  : assistantState === "SPEAKING"
-                    ? "VOICE RESPONSE"
-                    : "AWAITING INPUT"}
-            </div>
-          </div>
-
-          <div className="right-panel-footer">
-            <span>AEGIS SYSTEMS</span>
-            <span>ALL RIGHTS RESERVED · 2026</span>
-          </div>
-        </aside>
       </div>
     </main>
   );
