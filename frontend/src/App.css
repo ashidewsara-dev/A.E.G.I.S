@@ -1535,3 +1535,473 @@ button {
     scroll-behavior: auto !important;
   }
 }
+
+
+/* ==========================================
+   A.E.G.I.S. CONVERSATION MEMORY
+========================================== */
+
+.memory-section {
+  margin-top: 23px;
+  padding-right: 12px;
+  min-height: 0;
+}
+
+.memory-section-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 12px;
+  color: #68a1bd;
+  font-size: 8px;
+  font-weight: 800;
+  letter-spacing: 1.3px;
+}
+
+.memory-section-header button {
+  width: 25px;
+  height: 25px;
+  border: 1px solid rgba(75, 205, 255, 0.35);
+  border-radius: 4px;
+  background: rgba(39, 145, 193, 0.12);
+  color: #6edcff;
+  font-size: 17px;
+  transition: 0.2s;
+}
+
+.memory-section-header button:hover {
+  background: rgba(39, 145, 193, 0.3);
+  box-shadow: 0 0 12px rgba(65, 198, 255, 0.16);
+}
+
+.memory-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 270px;
+  overflow-y: auto;
+  padding-right: 3px;
+}
+
+.memory-list::-webkit-scrollbar {
+  width: 3px;
+}
+
+.memory-list::-webkit-scrollbar-thumb {
+  background: #28536c;
+  border-radius: 5px;
+}
+
+.memory-item {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: rgba(15, 35, 53, 0.45);
+  transition: 0.2s;
+}
+
+.memory-item:hover {
+  border-color: rgba(74, 194, 239, 0.2);
+  background: rgba(31, 80, 111, 0.2);
+}
+
+.memory-item.selected {
+  border-color: rgba(77, 205, 255, 0.3);
+  background: rgba(33, 119, 163, 0.16);
+  box-shadow: inset 2px 0 #51d2ff;
+}
+
+.memory-open {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+  padding: 9px 7px;
+  border: 0;
+  background: transparent;
+  text-align: left;
+}
+
+.memory-title {
+  display: block;
+  width: 100%;
+  overflow: hidden;
+  color: #a6c6d8;
+  font-size: 9px;
+  font-weight: 600;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.memory-open small {
+  color: #597990;
+  font-size: 7px;
+  letter-spacing: 0.2px;
+}
+
+.memory-delete {
+  flex: 0 0 23px;
+  width: 23px;
+  height: 25px;
+  margin-right: 4px;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: #71889b;
+  font-size: 16px;
+  opacity: 0;
+  transition: 0.2s;
+}
+
+.memory-item:hover .memory-delete,
+.memory-delete:focus-visible {
+  opacity: 1;
+}
+
+.memory-delete:hover {
+  background: rgba(210, 71, 91, 0.15);
+  color: #ff8497;
+}
+
+.memory-empty {
+  padding: 8px 4px;
+  color: #607b90;
+  font-size: 9px;
+  line-height: 1.6;
+}
+
+.memory-error {
+  color: #ff8294;
+  font-size: 8px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+
+/* ==========================================
+   FRIENDLY A.E.G.I.S. DASHBOARD
+   ========================================== */
+
+.friendly-dashboard {
+  background:
+    radial-gradient(ellipse at 55% 35%, rgba(19, 99, 145, 0.13), transparent 50%),
+    linear-gradient(135deg, #07101e, #091626 55%, #080f1d);
+}
+
+.friendly-layout {
+  grid-template-columns: 245px minmax(0, 1fr);
+  max-width: 1600px;
+  gap: 28px;
+  padding: 28px 32px;
+}
+
+.friendly-sidebar {
+  min-height: calc(100vh - 145px);
+  padding-right: 15px;
+}
+
+.memory-welcome {
+  margin-bottom: 27px;
+}
+
+.new-chat-button {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 10px;
+  width: 100%;
+  min-height: 43px;
+  margin-top: 16px;
+  padding: 0 13px;
+  border: 1px solid rgba(75, 205, 255, 0.4);
+  border-radius: 6px;
+  background: linear-gradient(
+    110deg,
+    rgba(30, 127, 175, 0.23),
+    rgba(16, 63, 95, 0.4)
+  );
+  color: #a9ecff;
+  font-size: 11px;
+  font-weight: 600;
+  transition: 0.2s ease;
+}
+
+.new-chat-button:hover {
+  border-color: #70dfff;
+  background: rgba(35, 146, 200, 0.25);
+  box-shadow: 0 0 18px rgba(54, 193, 255, 0.12);
+}
+
+.new-chat-button span {
+  color: #69d9ff;
+  font-size: 19px;
+}
+
+.friendly-sidebar .memory-section {
+  margin-top: 0;
+  padding-right: 0;
+}
+
+.friendly-sidebar .memory-section-header {
+  margin-bottom: 14px;
+}
+
+.friendly-sidebar .memory-list {
+  max-height: 430px;
+  gap: 7px;
+}
+
+.friendly-sidebar .memory-item {
+  background: rgba(18, 37, 55, 0.65);
+}
+
+.friendly-sidebar .memory-item.selected {
+  background: rgba(37, 133, 175, 0.17);
+}
+
+.friendly-sidebar .memory-title {
+  font-size: 10px;
+  line-height: 1.5;
+}
+
+.friendly-sidebar .memory-open small {
+  font-size: 8px;
+}
+
+.friendly-sidebar .memory-delete {
+  opacity: 0.5;
+}
+
+.friendly-sidebar .memory-empty {
+  font-size: 10px;
+  line-height: 1.8;
+}
+
+.friendly-sidebar-bottom {
+  margin-top: auto;
+}
+
+/* WELCOME AREA */
+
+.friendly-welcome {
+  margin-top: 8px;
+  margin-bottom: 20px;
+}
+
+.friendly-welcome h2 {
+  margin-top: 11px;
+  font-size: clamp(25px, 2.5vw, 34px);
+}
+
+.friendly-welcome p {
+  font-size: 12px;
+}
+
+/* SIMPLE INFORMATION CARDS */
+
+.workspace-summary {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 18px;
+}
+
+.summary-card {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  min-height: 75px;
+  padding: 12px;
+  border: 1px solid rgba(95, 173, 211, 0.17);
+  border-radius: 6px;
+  background: rgba(14, 32, 51, 0.83);
+  transition: border-color 0.2s ease;
+}
+
+.summary-card:hover {
+  border-color: rgba(83, 202, 255, 0.4);
+}
+
+.summary-icon {
+  display: grid;
+  place-items: center;
+  flex: 0 0 34px;
+  width: 34px;
+  height: 34px;
+  border: 1px solid rgba(77, 202, 255, 0.28);
+  border-radius: 6px;
+  background: rgba(34, 138, 187, 0.12);
+  color: #70dfff;
+  font-size: 19px;
+}
+
+.summary-card > div:last-child {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.summary-card span {
+  color: #789bb1;
+  font-size: 7px;
+  font-weight: 800;
+  letter-spacing: 0.8px;
+}
+
+.summary-card strong {
+  overflow: hidden;
+  color: #d8effb;
+  font-size: 10px;
+  font-weight: 700;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.summary-card small {
+  overflow: hidden;
+  color: #69869a;
+  font-size: 8px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+/* KEEP THE ORIGINAL LIVE NEURAL CORE */
+
+.friendly-main .command-center {
+  margin-top: 0;
+}
+
+.friendly-main .core-visual {
+  height: 235px;
+}
+
+.friendly-main .core-visual::before,
+.friendly-main .core-visual::after {
+  opacity: 0.7;
+}
+
+/* FRIENDLIER CHAT */
+
+.friendly-chat {
+  margin-top: 19px;
+}
+
+.friendly-chat .chat-header {
+  padding: 17px 20px;
+}
+
+.friendly-chat .chat-header h3 {
+  max-width: 360px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.friendly-chat .messages {
+  min-height: 150px;
+  max-height: 300px;
+}
+
+.friendly-chat-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 13px 20px;
+  color: #66849a;
+  font-size: 8px;
+  font-weight: 700;
+  letter-spacing: 0.9px;
+}
+
+.friendly-main .input-area {
+  min-height: 58px;
+  border-radius: 6px;
+}
+
+.friendly-main .input-area input {
+  font-size: 12px;
+}
+
+.friendly-main .send-button {
+  padding: 0 17px;
+  border-radius: 5px;
+  font-size: 9px;
+}
+
+/* RESPONSIVE TABLET */
+
+@media (max-width: 1100px) {
+  .friendly-layout {
+    grid-template-columns: 205px minmax(0, 1fr);
+    gap: 18px;
+    padding: 22px 20px;
+  }
+
+  .workspace-summary {
+    gap: 8px;
+  }
+
+  .summary-card {
+    padding: 9px;
+    gap: 8px;
+  }
+}
+
+/* RESPONSIVE MOBILE */
+
+@media (max-width: 650px) {
+  .friendly-layout {
+    display: flex;
+    flex-direction: column;
+    gap: 19px;
+    padding: 17px 12px 25px;
+  }
+
+  .friendly-main {
+    order: 1;
+  }
+
+  .friendly-sidebar {
+    display: flex;
+    order: 2;
+    min-height: auto;
+    padding: 17px 0 0;
+    border-right: 0;
+    border-top: 1px solid rgba(129, 190, 221, 0.12);
+  }
+
+  .friendly-sidebar .memory-welcome {
+    margin-bottom: 17px;
+  }
+
+  .friendly-sidebar .memory-list {
+    max-height: 230px;
+  }
+
+  .workspace-summary {
+    grid-template-columns: 1fr;
+    gap: 8px;
+  }
+
+  .summary-card {
+    min-height: 61px;
+    padding: 10px 12px;
+  }
+
+  .friendly-main .core-visual {
+    height: 205px;
+  }
+
+  .friendly-chat-footer {
+    flex-wrap: wrap;
+    font-size: 7px;
+  }
+}
