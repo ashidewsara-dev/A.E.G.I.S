@@ -1,21 +1,33 @@
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.api.automation import router as automation_router
 from app.api.chat import router as chat_router
+from app.api.system import router as system_router
+from app.core.config import settings
+from app.database.memory import initialize_database
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    initialize_database()
+    yield
+
 
 app = FastAPI(
-    title="A.E.G.I.S.",
-    description="Artificially Enhanced Guidance and Intelligent Support",
-    version="1.0.0"
+    title=settings.app_name,
+    description="Hybrid AI-powered personal assistant",
+    version=settings.app_version,
+    lifespan=lifespan,
 )
 
-# Allow the React frontend to communicate with the backend
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
         "http://localhost:5173",
-        "http://127.0.0.1:5173"
+        "http://127.0.0.1:5173",
     ],
     allow_credentials=True,
     allow_methods=["*"],
@@ -23,20 +35,19 @@ app.add_middleware(
 )
 
 app.include_router(chat_router)
+app.include_router(automation_router)
+app.include_router(system_router)
 
 
 @app.get("/")
 async def root():
     return {
-        "name": "A.E.G.I.S.",
+        "name": settings.app_name,
         "message": "A.E.G.I.S. backend is online.",
-        "status": "ready"
+        "status": "ready",
     }
 
 
 @app.get("/health")
 async def health_check():
-    return {
-        "status": "healthy",
-        "system": "A.E.G.I.S."
-    }
+    return {"status": "healthy", "system": settings.app_name}
