@@ -57,6 +57,7 @@ type SpeechWindow = Window & {
 const API_BASE_URL = (import.meta.env.VITE_API_URL || "http://127.0.0.1:8000").replace(/\/+$/, "");
 const API_URL = `${API_BASE_URL}/api/chat/`;
 const HISTORY_URL = `${API_BASE_URL}/api/chat/conversations`;
+const VOICE_URL = `${API_BASE_URL}/api/voice`;
 const STORAGE_KEY = "aegis_conversation_id";
 
 function App() {
@@ -129,6 +130,29 @@ function App() {
   const speechPendingTextRef = useRef("");
   const speechUtteranceActiveRef = useRef(false);
   const speechStreamFinishedRef = useRef(false);
+  const audioPlaybackRef = useRef<HTMLAudioElement | null>(null);
+  const speechFetchAbortRef = useRef<AbortController | null>(null);
+  const audioObjectUrlRef = useRef<string | null>(null);
+
+  // Stop both the new server-generated Edge TTS audio and browser fallback.
+  const stopSpeechOutput = () => {
+    speechFetchAbortRef.current?.abort();
+    speechFetchAbortRef.current = null;
+    if (audioPlaybackRef.current) {
+      audioPlaybackRef.current.onended = null;
+      audioPlaybackRef.current.onerror = null;
+      audioPlaybackRef.current.pause();
+      audioPlaybackRef.current.removeAttribute("src");
+      audioPlaybackRef.current.load();
+      audioPlaybackRef.current = null;
+    }
+    if (audioObjectUrlRef.current) {
+      URL.revokeObjectURL(audioObjectUrlRef.current);
+      audioObjectUrlRef.current = null;
+    }
+    window.speechSynthesis?.cancel();
+    speechUtteranceActiveRef.current = false;
+  };
 
   // ------------------------------------------
   // CLOCK
@@ -342,7 +366,7 @@ function App() {
   useEffect(() => {
     return () => {
       recognitionRef.current?.stop();
-      window.speechSynthesis?.cancel();
+      stopSpeechOutput();
 
       if (restartTimerRef.current !== null) {
         window.clearTimeout(restartTimerRef.current);
@@ -461,7 +485,7 @@ function App() {
             assistantSpeakingRef.current = false;
 
             // Stop the current spoken response immediately.
-            window.speechSynthesis.cancel();
+            stopSpeechOutput();
             stopAudioMeter();
             setAssistantState("LISTENING");
 
@@ -543,7 +567,7 @@ function App() {
     }
   };
 
-  const playNextSpeechChunk = () => {
+  const playNextSpeechChunk = async () => {
     if (speechUtteranceActiveRef.current || interruptionTriggeredRef.current) return;
 
     const nextText = speechQueueRef.current.shift();
@@ -552,61 +576,105 @@ function App() {
       return;
     }
 
-    if (!("speechSynthesis" in window)) {
-      speechQueueRef.current = [];
-      if (speechStreamFinishedRef.current) finishSpeechPlayback();
-      return;
-    }
-
-    const utterance = new SpeechSynthesisUtterance(nextText);
-    utterance.lang = "en-US";
-    utterance.rate = 0.95;
-    utterance.pitch = 0.85;
-    utterance.volume = 1;
-
-    const voices = window.speechSynthesis.getVoices();
-    const selectedVoice =
-      voices.find((voice) => /david|mark|guy|daniel|james|alex|tom/i.test(voice.name)) ??
-      voices.find((voice) => voice.lang.toLowerCase().startsWith("en"));
-    if (selectedVoice) utterance.voice = selectedVoice;
-
-    utterance.onstart = () => {
-      speechUtteranceActiveRef.current = true;
-      assistantSpeakingRef.current = true;
-      setAssistantState("SPEAKING");
-      if (handsFreeRef.current) void startAudioMeter();
-    };
-
-    utterance.onend = () => {
-      speechUtteranceActiveRef.current = false;
-      assistantSpeakingRef.current = false;
-      if (interruptionTriggeredRef.current) return;
-      // Keep the microphone meter alive between queued sentences.
-      if (speechQueueRef.current.length > 0) {
-        playNextSpeechChunk();
-      } else if (speechStreamFinishedRef.current) {
-        finishSpeechPlayback();
-      } else {
-        setAssistantState("THINKING");
-      }
-    };
-
-    utterance.onerror = (event) => {
-      console.warn("Speech synthesis error:", event.error);
-      speechUtteranceActiveRef.current = false;
-      assistantSpeakingRef.current = false;
-      if (interruptionTriggeredRef.current) return;
-      if (speechQueueRef.current.length > 0) playNextSpeechChunk();
-      else if (speechStreamFinishedRef.current) finishSpeechPlayback();
-      else setAssistantState("THINKING");
-    };
-
     speechUtteranceActiveRef.current = true;
     setAssistantState("SPEAKING");
-    // Chrome can leave speech synthesis paused after tab/device state changes.
-    // Resume immediately before enqueueing the first phrase.
-    window.speechSynthesis.resume();
-    window.speechSynthesis.speak(utterance);
+    const controller = new AbortController();
+    speechFetchAbortRef.current = controller;
+
+    try {
+      const response = await fetch(`${VOICE_URL}/speak`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: nextText }),
+        signal: controller.signal,
+      });
+      if (!response.ok) {
+        const detail = await response.json().catch(() => ({}));
+        throw new Error(detail.detail || `Voice service returned ${response.status}`);
+      }
+
+      const audioBlob = await response.blob();
+      if (controller.signal.aborted || interruptionTriggeredRef.current) return;
+      const objectUrl = URL.createObjectURL(audioBlob);
+      audioObjectUrlRef.current = objectUrl;
+      const audio = new Audio(objectUrl);
+      audioPlaybackRef.current = audio;
+
+      audio.onplay = () => {
+        assistantSpeakingRef.current = true;
+        setAssistantState("SPEAKING");
+        if (handsFreeRef.current) void startAudioMeter();
+      };
+      audio.onended = () => {
+        if (audioObjectUrlRef.current === objectUrl) {
+          URL.revokeObjectURL(objectUrl);
+          audioObjectUrlRef.current = null;
+        }
+        audioPlaybackRef.current = null;
+        speechFetchAbortRef.current = null;
+        speechUtteranceActiveRef.current = false;
+        assistantSpeakingRef.current = false;
+        if (interruptionTriggeredRef.current) return;
+        if (speechQueueRef.current.length > 0) void playNextSpeechChunk();
+        else if (speechStreamFinishedRef.current) finishSpeechPlayback();
+        else setAssistantState("THINKING");
+      };
+      audio.onerror = () => {
+        if (audioObjectUrlRef.current === objectUrl) {
+          URL.revokeObjectURL(objectUrl);
+          audioObjectUrlRef.current = null;
+        }
+        audioPlaybackRef.current = null;
+        speechUtteranceActiveRef.current = false;
+        assistantSpeakingRef.current = false;
+        if (interruptionTriggeredRef.current) return;
+        setAssistantState("ERROR");
+        if (speechQueueRef.current.length > 0) void playNextSpeechChunk();
+        else if (speechStreamFinishedRef.current) finishSpeechPlayback();
+      };
+      await audio.play();
+    } catch (error) {
+      if (controller.signal.aborted || interruptionTriggeredRef.current) return;
+      console.warn("Edge TTS unavailable; using browser speech fallback:", error);
+      speechFetchAbortRef.current = null;
+
+      if (!("speechSynthesis" in window)) {
+        speechUtteranceActiveRef.current = false;
+        assistantSpeakingRef.current = false;
+        if (speechQueueRef.current.length > 0) void playNextSpeechChunk();
+        else if (speechStreamFinishedRef.current) finishSpeechPlayback();
+        return;
+      }
+
+      const utterance = new SpeechSynthesisUtterance(nextText);
+      utterance.lang = "en-US";
+      utterance.rate = 0.95;
+      utterance.pitch = 0.85;
+      const voices = window.speechSynthesis.getVoices();
+      const selectedVoice = voices.find((voice) => /david|mark|guy|daniel|james|alex|tom/i.test(voice.name)) ?? voices.find((voice) => voice.lang.toLowerCase().startsWith("en"));
+      if (selectedVoice) utterance.voice = selectedVoice;
+      utterance.onstart = () => {
+        assistantSpeakingRef.current = true;
+        setAssistantState("SPEAKING");
+        if (handsFreeRef.current) void startAudioMeter();
+      };
+      utterance.onend = () => {
+        speechUtteranceActiveRef.current = false;
+        assistantSpeakingRef.current = false;
+        if (interruptionTriggeredRef.current) return;
+        if (speechQueueRef.current.length > 0) void playNextSpeechChunk();
+        else if (speechStreamFinishedRef.current) finishSpeechPlayback();
+        else setAssistantState("THINKING");
+      };
+      utterance.onerror = () => {
+        speechUtteranceActiveRef.current = false;
+        assistantSpeakingRef.current = false;
+        if (speechQueueRef.current.length > 0) void playNextSpeechChunk();
+        else if (speechStreamFinishedRef.current) finishSpeechPlayback();
+      };
+      window.speechSynthesis.resume();
+      window.speechSynthesis.speak(utterance);
+    }
   };
 
   // Queue complete sentences as soon as they arrive from the language model.
@@ -674,7 +742,7 @@ function App() {
     speechStreamFinishedRef.current = false;
     interruptionTriggeredRef.current = false;
     assistantSpeakingRef.current = false;
-    window.speechSynthesis?.cancel();
+    stopSpeechOutput();
     setAssistantState("THINKING");
     setInterimTranscript("");
     setMessages((previous) => [
