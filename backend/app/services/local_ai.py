@@ -1,6 +1,9 @@
 """Local Qwen provider through the Ollama HTTP API."""
 
-from typing import Any
+from __future__ import annotations
+
+import json
+from typing import Any, AsyncIterator
 
 import httpx
 
@@ -15,45 +18,59 @@ LOCAL_SYSTEM_PROMPT = (
 )
 
 
-async def generate_local_response(
+def _build_messages(
     message: str,
-    history: list[dict[str, Any]] | None = None,
-) -> str:
-    """Generate a response using the locally installed Ollama model."""
-    messages: list[dict[str, str]] = [
-        {"role": "system", "content": LOCAL_SYSTEM_PROMPT}
-    ]
-
+    history: list[dict[str, Any]] | None,
+) -> list[dict[str, str]]:
+    messages = [{"role": "system", "content": LOCAL_SYSTEM_PROMPT}]
     if history:
         for item in history[-settings.chat_history_messages :]:
             role = item.get("role")
             content = str(item.get("content", "")).strip()
             if role in ("user", "assistant") and content:
-                messages.append({"role": role, "content": content[-settings.chat_history_chars_per_message :]})
-
+                messages.append({
+                    "role": role,
+                    "content": content[-settings.chat_history_chars_per_message :],
+                })
     messages.append({"role": "user", "content": message.strip()})
+    return messages
 
+
+async def generate_local_response_stream(
+    message: str,
+    history: list[dict[str, Any]] | None = None,
+) -> AsyncIterator[str]:
+    """Yield Qwen text chunks as Ollama produces them."""
     payload = {
         "model": settings.ollama_model,
-        "messages": messages,
-        "stream": False,
+        "messages": _build_messages(message, history),
+        "stream": True,
         "keep_alive": settings.ollama_keep_alive,
-        "options": {
-            "temperature": 0.6,
-            "num_ctx": 2048,
-            "num_predict": 256,
-        },
+        "options": {"temperature": 0.6, "num_ctx": 2048, "num_predict": 256},
     }
-
     timeout = httpx.Timeout(settings.ollama_timeout_seconds, connect=10.0)
+    received_text = False
     try:
         async with httpx.AsyncClient(timeout=timeout) as client:
-            response = await client.post(
-                f"{settings.ollama_base_url}/api/chat",
-                json=payload,
-            )
-            response.raise_for_status()
-            result = response.json()
+            async with client.stream(
+                "POST", f"{settings.ollama_base_url}/api/chat", json=payload
+            ) as response:
+                response.raise_for_status()
+                async for line in response.aiter_lines():
+                    if not line:
+                        continue
+                    try:
+                        item = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if item.get("error"):
+                        raise RuntimeError(str(item["error"]))
+                    content = item.get("message", {}).get("content", "")
+                    if isinstance(content, str) and content:
+                        received_text = True
+                        yield content
+                    if item.get("done"):
+                        break
     except httpx.ConnectError as exc:
         raise RuntimeError(
             "Cannot connect to Ollama. Start the Ollama application and try again."
@@ -66,8 +83,21 @@ async def generate_local_response(
         raise RuntimeError(
             f"Ollama returned HTTP {exc.response.status_code}. Check the local model."
         ) from exc
+    except httpx.RequestError as exc:
+        raise RuntimeError("A network error occurred while contacting Ollama.") from exc
 
-    answer = result.get("message", {}).get("content", "")
-    if not isinstance(answer, str) or not answer.strip():
+    if not received_text:
         raise RuntimeError("Ollama returned an empty response.")
-    return answer.strip()
+
+
+async def generate_local_response(
+    message: str,
+    history: list[dict[str, Any]] | None = None,
+) -> str:
+    chunks: list[str] = []
+    async for chunk in generate_local_response_stream(message, history):
+        chunks.append(chunk)
+    answer = "".join(chunks).strip()
+    if not answer:
+        raise RuntimeError("Ollama returned an empty response.")
+    return answer
