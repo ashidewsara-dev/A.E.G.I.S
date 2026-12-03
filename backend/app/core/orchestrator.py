@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import time
 from typing import Any, AsyncIterator
 
 from app.core.config import settings
@@ -12,6 +14,10 @@ from app.services.online_ai import (
     generate_online_response,
     generate_online_response_stream,
 )
+
+
+# Time until which Hybrid mode skips Gemini after a failure.
+_gemini_retry_at = 0.0
 
 
 async def _local_result(
@@ -90,14 +96,26 @@ async def stream_response(
             yield {"type": "error", "message": f"Local AI is unavailable. {error}"}
         return
 
+    global _gemini_retry_at
     gemini_error: str | None = None
-    if settings.gemini_api_key:
+    hybrid = normalized_mode == "hybrid"
+    if hybrid and time.monotonic() < _gemini_retry_at:
+        gemini_error = "Gemini failed recently, so the local model is being used."
+    elif settings.gemini_api_key:
         iterator = generate_online_response_stream(message, history).__aiter__()
+        limit = settings.gemini_first_token_timeout if hybrid else None
+        failed = True
         try:
-            first_chunk = await anext(iterator)
+            first_chunk = await asyncio.wait_for(anext(iterator), limit)
+            failed = False
+        except TimeoutError:
+            gemini_error = f"Gemini sent nothing within {limit:g} seconds."
         except (GeminiAPIError, GeminiConfigurationError, StopAsyncIteration) as error:
             gemini_error = str(error) or "Gemini completed without a text response."
-        else:
+        if failed and hybrid:
+            _gemini_retry_at = time.monotonic() + settings.gemini_cooldown_seconds
+            print(f"Switching to the local model: {gemini_error}")
+        if not failed:
             yield {"type": "meta", "provider": "gemini", "model": settings.gemini_model, "mode": normalized_mode}
             yield {"type": "token", "text": first_chunk}
             try:
