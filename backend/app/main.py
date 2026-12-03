@@ -1,3 +1,4 @@
+import asyncio
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -6,15 +7,19 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.automation import router as automation_router
 from app.api.chat import router as chat_router
 from app.api.system import router as system_router
-from app.api.voice import router as voice_router
 from app.core.config import settings
 from app.database.memory import initialize_database
+from app.services.http import close_client
+from app.services.local_ai import warm_up_local_model
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     initialize_database()
+    warm_up = asyncio.create_task(warm_up_local_model())
     yield
+    warm_up.cancel()
+    await close_client()
 
 
 app = FastAPI(
@@ -38,7 +43,6 @@ app.add_middleware(
 app.include_router(chat_router)
 app.include_router(automation_router)
 app.include_router(system_router)
-app.include_router(voice_router)
 
 
 @app.get("/")
