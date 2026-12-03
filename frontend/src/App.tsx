@@ -1,6 +1,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import "./App.css";
+import { Speaker } from "./voice/speaker";
 
 type Mode = "local" | "online" | "hybrid";
 
@@ -57,8 +58,14 @@ type SpeechWindow = Window & {
 const API_BASE_URL = (import.meta.env.VITE_API_URL || "http://127.0.0.1:8000").replace(/\/+$/, "");
 const API_URL = `${API_BASE_URL}/api/chat/`;
 const HISTORY_URL = `${API_BASE_URL}/api/chat/conversations`;
-const VOICE_URL = `${API_BASE_URL}/api/voice`;
 const STORAGE_KEY = "aegis_conversation_id";
+
+// Voice tuning
+const SILENCE_MS = 800; // pause after you stop talking before the message is sent
+const FINAL_SILENCE_MS = 500; // shorter pause once the browser marks the text final
+const TEXT_WAIT_MS = 1500; // longest the on-screen text waits for the voice
+const BARGE_IN_LEVEL = 0.12; // raise if A.E.G.I.S. interrupts itself through speakers
+const BARGE_IN_FRAMES = 18; // about 300 ms of sustained speech
 
 function App() {
   // ------------------------------------------
@@ -122,37 +129,18 @@ function App() {
   const loadingRef = useRef(false);
   const manualStopRef = useRef(false);
 
-  // Voice interruption and incremental speech state.
+  // Voice, streaming and interruption state.
   const assistantSpeakingRef = useRef(false);
-  const interruptionTriggeredRef = useRef(false);
   const audioMeterGenerationRef = useRef(0);
-  const speechQueueRef = useRef<string[]>([]);
-  const speechPendingTextRef = useRef("");
-  const speechUtteranceActiveRef = useRef(false);
-  const speechStreamFinishedRef = useRef(false);
-  const audioPlaybackRef = useRef<HTMLAudioElement | null>(null);
-  const speechFetchAbortRef = useRef<AbortController | null>(null);
-  const audioObjectUrlRef = useRef<string | null>(null);
+  const speakerRef = useRef<Speaker | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const requestIdRef = useRef(0);
+  const revealRef = useRef<() => void>(() => {});
+  const silenceTimerRef = useRef<number | null>(null);
 
-  // Stop both the new server-generated Edge TTS audio and browser fallback.
-  const stopSpeechOutput = () => {
-    speechFetchAbortRef.current?.abort();
-    speechFetchAbortRef.current = null;
-    if (audioPlaybackRef.current) {
-      audioPlaybackRef.current.onended = null;
-      audioPlaybackRef.current.onerror = null;
-      audioPlaybackRef.current.pause();
-      audioPlaybackRef.current.removeAttribute("src");
-      audioPlaybackRef.current.load();
-      audioPlaybackRef.current = null;
-    }
-    if (audioObjectUrlRef.current) {
-      URL.revokeObjectURL(audioObjectUrlRef.current);
-      audioObjectUrlRef.current = null;
-    }
-    window.speechSynthesis?.cancel();
-    speechUtteranceActiveRef.current = false;
-  };
+  // Microphone callbacks outlive a render, so they call the newest functions.
+  const sendMessageRef = useRef<(text: string) => void>(() => {});
+  const startListeningRef = useRef<() => void>(() => {});
 
   // ------------------------------------------
   // CLOCK
@@ -208,10 +196,28 @@ function App() {
   }, []);
 
   // ------------------------------------------
+  // STOP THE CURRENT ANSWER
+  // ------------------------------------------
+
+  const cancelResponse = useCallback(() => {
+    requestIdRef.current += 1;
+    abortRef.current?.abort();
+    abortRef.current = null;
+    speakerRef.current?.stop();
+    assistantSpeakingRef.current = false;
+    revealRef.current();
+    revealRef.current = () => {};
+    loadingRef.current = false;
+    setLoading(false);
+    setAssistantState("STANDBY");
+  }, []);
+
+  // ------------------------------------------
   // OPEN SAVED CONVERSATION
   // ------------------------------------------
 
   const openConversation = useCallback(async (id: string) => {
+    cancelResponse();
     try {
       setHistoryError("");
 
@@ -263,13 +269,14 @@ function App() {
       console.error("Conversation retrieval error:", error);
       setHistoryError("Could not open this conversation.");
     }
-  }, []);
+  }, [cancelResponse]);
 
   // ------------------------------------------
   // NEW CONVERSATION
   // ------------------------------------------
 
   const startNewConversation = () => {
+    cancelResponse();
     setConversationId(null);
 
     try {
@@ -366,7 +373,8 @@ function App() {
   useEffect(() => {
     return () => {
       recognitionRef.current?.stop();
-      stopSpeechOutput();
+      abortRef.current?.abort();
+      speakerRef.current?.stop();
 
       if (restartTimerRef.current !== null) {
         window.clearTimeout(restartTimerRef.current);
@@ -473,35 +481,12 @@ function App() {
         // While A.E.G.I.S. is speaking, listen for sustained user speech.
         // Browser echo cancellation helps reduce false triggers from the speakers.
         if (assistantSpeakingRef.current && handsFreeRef.current) {
-          if (rms > 0.08) {
-            speechFrames += 1;
-          } else {
-            speechFrames = 0;
-          }
+          speechFrames = rms > BARGE_IN_LEVEL ? speechFrames + 1 : 0;
 
-          // About 200 ms of continuous microphone activity.
-          if (speechFrames >= 12 && !interruptionTriggeredRef.current) {
-            interruptionTriggeredRef.current = true;
-            assistantSpeakingRef.current = false;
-
-            // Stop the current spoken response immediately.
-            stopSpeechOutput();
+          if (speechFrames >= BARGE_IN_FRAMES) {
+            cancelResponse();
             stopAudioMeter();
-            setAssistantState("LISTENING");
-
-            // Give the browser a moment to release the audio output before
-            // starting SpeechRecognition again.
-            window.setTimeout(() => {
-              if (
-                handsFreeRef.current &&
-                !manualStopRef.current &&
-                !loadingRef.current &&
-                !recognitionRef.current
-              ) {
-                void startListening();
-              }
-            }, 250);
-
+            scheduleHandsFreeRestart(150);
             return;
           }
         }
@@ -539,191 +524,32 @@ function App() {
         !loadingRef.current &&
         !recognitionRef.current
       ) {
-        void startListening();
+        startListeningRef.current();
       }
     }, delay);
   };
 
   // ------------------------------------------
-  // INCREMENTAL TEXT TO SPEECH
+  // SPEECH OUTPUT
   // ------------------------------------------
 
-  const finishSpeechPlayback = () => {
-    speechUtteranceActiveRef.current = false;
-    assistantSpeakingRef.current = false;
-    stopAudioMeter();
-
-    if (interruptionTriggeredRef.current) {
-      // The user interrupted. Do not resume the old response.
-      if (handsFreeRef.current) scheduleHandsFreeRestart(300);
-      else setAssistantState("STANDBY");
-      return;
-    }
-
-    if (handsFreeRef.current) {
-      scheduleHandsFreeRestart();
-    } else {
-      setAssistantState("STANDBY");
-    }
-  };
-
-  const playNextSpeechChunk = async () => {
-    if (speechUtteranceActiveRef.current || interruptionTriggeredRef.current) return;
-
-    const nextText = speechQueueRef.current.shift();
-    if (!nextText) {
-      if (speechStreamFinishedRef.current) finishSpeechPlayback();
-      return;
-    }
-
-    speechUtteranceActiveRef.current = true;
-    setAssistantState("SPEAKING");
-    const controller = new AbortController();
-    speechFetchAbortRef.current = controller;
-
-    try {
-      const response = await fetch(`${VOICE_URL}/speak`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: nextText }),
-        signal: controller.signal,
-      });
-      if (!response.ok) {
-        const detail = await response.json().catch(() => ({}));
-        throw new Error(detail.detail || `Voice service returned ${response.status}`);
-      }
-
-      const audioBlob = await response.blob();
-      if (controller.signal.aborted || interruptionTriggeredRef.current) return;
-      const objectUrl = URL.createObjectURL(audioBlob);
-      audioObjectUrlRef.current = objectUrl;
-      const audio = new Audio(objectUrl);
-      audioPlaybackRef.current = audio;
-
-      audio.onplay = () => {
+  const getSpeaker = () => {
+    speakerRef.current ??= new Speaker({
+      onStart: () => {
+        revealRef.current(); // show text at the moment the voice begins
         assistantSpeakingRef.current = true;
         setAssistantState("SPEAKING");
         if (handsFreeRef.current) void startAudioMeter();
-      };
-      audio.onended = () => {
-        if (audioObjectUrlRef.current === objectUrl) {
-          URL.revokeObjectURL(objectUrl);
-          audioObjectUrlRef.current = null;
-        }
-        audioPlaybackRef.current = null;
-        speechFetchAbortRef.current = null;
-        speechUtteranceActiveRef.current = false;
+      },
+      onIdle: () => {
+        revealRef.current();
         assistantSpeakingRef.current = false;
-        if (interruptionTriggeredRef.current) return;
-        if (speechQueueRef.current.length > 0) void playNextSpeechChunk();
-        else if (speechStreamFinishedRef.current) finishSpeechPlayback();
-        else setAssistantState("THINKING");
-      };
-      audio.onerror = () => {
-        if (audioObjectUrlRef.current === objectUrl) {
-          URL.revokeObjectURL(objectUrl);
-          audioObjectUrlRef.current = null;
-        }
-        audioPlaybackRef.current = null;
-        speechUtteranceActiveRef.current = false;
-        assistantSpeakingRef.current = false;
-        if (interruptionTriggeredRef.current) return;
-        setAssistantState("ERROR");
-        if (speechQueueRef.current.length > 0) void playNextSpeechChunk();
-        else if (speechStreamFinishedRef.current) finishSpeechPlayback();
-      };
-      await audio.play();
-    } catch (error) {
-      if (controller.signal.aborted || interruptionTriggeredRef.current) return;
-      console.warn("Edge TTS unavailable; using browser speech fallback:", error);
-      speechFetchAbortRef.current = null;
-
-      if (!("speechSynthesis" in window)) {
-        speechUtteranceActiveRef.current = false;
-        assistantSpeakingRef.current = false;
-        if (speechQueueRef.current.length > 0) void playNextSpeechChunk();
-        else if (speechStreamFinishedRef.current) finishSpeechPlayback();
-        return;
-      }
-
-      const utterance = new SpeechSynthesisUtterance(nextText);
-      utterance.lang = "en-US";
-      utterance.rate = 0.95;
-      utterance.pitch = 0.85;
-      const voices = window.speechSynthesis.getVoices();
-      const selectedVoice = voices.find((voice) => /david|mark|guy|daniel|james|alex|tom/i.test(voice.name)) ?? voices.find((voice) => voice.lang.toLowerCase().startsWith("en"));
-      if (selectedVoice) utterance.voice = selectedVoice;
-      utterance.onstart = () => {
-        assistantSpeakingRef.current = true;
-        setAssistantState("SPEAKING");
-        if (handsFreeRef.current) void startAudioMeter();
-      };
-      utterance.onend = () => {
-        speechUtteranceActiveRef.current = false;
-        assistantSpeakingRef.current = false;
-        if (interruptionTriggeredRef.current) return;
-        if (speechQueueRef.current.length > 0) void playNextSpeechChunk();
-        else if (speechStreamFinishedRef.current) finishSpeechPlayback();
-        else setAssistantState("THINKING");
-      };
-      utterance.onerror = () => {
-        speechUtteranceActiveRef.current = false;
-        assistantSpeakingRef.current = false;
-        if (speechQueueRef.current.length > 0) void playNextSpeechChunk();
-        else if (speechStreamFinishedRef.current) finishSpeechPlayback();
-      };
-      window.speechSynthesis.resume();
-      window.speechSynthesis.speak(utterance);
-    }
-  };
-
-  // Queue complete sentences as soon as they arrive from the language model.
-  const queueSpeechText = (incomingText: string) => {
-    if (interruptionTriggeredRef.current || !incomingText) return;
-    speechPendingTextRef.current += incomingText;
-
-    while (true) {
-      const match = speechPendingTextRef.current.match(/^([\s\S]*?[.!?。！？])(?:\s+|$)/);
-      if (match) {
-        const sentence = match[1].trim();
-        speechPendingTextRef.current = speechPendingTextRef.current.slice(match[0].length);
-        if (sentence) speechQueueRef.current.push(sentence);
-        continue;
-      }
-
-      // Start speaking before the model finishes a long first sentence.
-      // Prefer a natural pause (comma/semicolon/colon); otherwise split at a
-      // nearby word boundary so the first spoken phrase starts sooner.
-      if (speechPendingTextRef.current.length >= 72) {
-        const pending = speechPendingTextRef.current;
-        const punctuationMatches = [...pending.slice(0, 82).matchAll(/[,;:]/g)];
-        const punctuationAt = punctuationMatches.length
-          ? punctuationMatches[punctuationMatches.length - 1].index
-          : -1;
-        const splitAt = punctuationAt >= 42
-          ? punctuationAt + 1
-          : pending.lastIndexOf(" ", 72);
-
-        if (splitAt >= 42) {
-          speechQueueRef.current.push(pending.slice(0, splitAt).trim());
-          speechPendingTextRef.current = pending.slice(splitAt).trimStart();
-          continue;
-        }
-      }
-      break;
-    }
-
-    if (speechQueueRef.current.length > 0) playNextSpeechChunk();
-  };
-
-  const finishSpeechStream = () => {
-    speechStreamFinishedRef.current = true;
-    const remainder = speechPendingTextRef.current.trim();
-    speechPendingTextRef.current = "";
-    if (remainder && !interruptionTriggeredRef.current) {
-      speechQueueRef.current.push(remainder);
-    }
-    if (!speechUtteranceActiveRef.current) playNextSpeechChunk();
+        stopAudioMeter();
+        setAssistantState("STANDBY");
+        if (handsFreeRef.current) scheduleHandsFreeRestart(300);
+      },
+    });
+    return speakerRef.current;
   };
 
   // ------------------------------------------
@@ -734,15 +560,16 @@ function App() {
     const text = (voiceMessage ?? message).trim();
     if (!text || loadingRef.current) return;
 
+    cancelResponse();
+    clearRestartTimer();
+    const requestId = requestIdRef.current;
+    const isStale = () => requestId !== requestIdRef.current;
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const speaker = getSpeaker();
+
     loadingRef.current = true;
     setLoading(true);
-    speechQueueRef.current = [];
-    speechPendingTextRef.current = "";
-    speechUtteranceActiveRef.current = false;
-    speechStreamFinishedRef.current = false;
-    interruptionTriggeredRef.current = false;
-    assistantSpeakingRef.current = false;
-    stopSpeechOutput();
     setAssistantState("THINKING");
     setInterimTranscript("");
     setMessages((previous) => [
@@ -754,6 +581,8 @@ function App() {
 
     let streamedReply = "";
     let streamError = "";
+    let textVisible = false;
+    let revealTimer: number | undefined;
 
     const updateAssistantMessage = (content: string) => {
       setMessages((previous) => {
@@ -766,8 +595,17 @@ function App() {
       });
     };
 
+    // Text is held briefly so it appears together with the voice.
+    const reveal = () => {
+      window.clearTimeout(revealTimer);
+      textVisible = true;
+      if (streamedReply) updateAssistantMessage(streamedReply);
+    };
+    revealRef.current = reveal;
+
     try {
       let response = await fetch(`${API_URL}stream`, {
+        signal: controller.signal,
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ message: text, mode, conversation_id: conversationId }),
@@ -780,6 +618,7 @@ function App() {
           console.warn("Unable to clear saved ID:", error);
         }
         response = await fetch(`${API_URL}stream`, {
+          signal: controller.signal,
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ message: text, mode, conversation_id: null }),
@@ -795,7 +634,7 @@ function App() {
 
       const processEvent = (rawEvent: string) => {
         const dataLine = rawEvent.split("\n").find((line) => line.startsWith("data:"));
-        if (!dataLine) return;
+        if (!dataLine || isStale()) return;
         const payload = JSON.parse(dataLine.slice(5).trim());
 
         if (payload.type === "conversation" && typeof payload.conversation_id === "string") {
@@ -806,9 +645,10 @@ function App() {
         } else if (payload.type === "meta") {
           setProvider(payload.provider ?? "unknown");
         } else if (payload.type === "token" && typeof payload.text === "string") {
+          if (!streamedReply) revealTimer = window.setTimeout(reveal, TEXT_WAIT_MS);
           streamedReply += payload.text;
-          updateAssistantMessage(streamedReply);
-          queueSpeechText(payload.text);
+          if (textVisible) updateAssistantMessage(streamedReply);
+          speaker.push(payload.text);
         } else if (payload.type === "error") {
           streamError = payload.message || "The AI stream encountered an error.";
         }
@@ -827,8 +667,10 @@ function App() {
       buffer += decoder.decode();
       if (buffer.trim()) processEvent(buffer);
 
+      if (isStale()) return;
       if (streamError && !streamedReply) throw new Error(streamError);
       if (streamError) {
+        reveal();
         updateAssistantMessage(`${streamedReply}\n\n[Streaming interrupted: ${streamError}]`);
       }
       if (!streamedReply && !streamError) {
@@ -837,8 +679,10 @@ function App() {
       }
 
       void loadConversations();
-      finishSpeechStream();
+      speaker.end();
     } catch (error) {
+      if (isStale()) return; // stopped on purpose
+      reveal();
       console.error("A.E.G.I.S. streaming connection error:", error);
       const messageText = error instanceof Error ? error.message : "Unknown streaming error.";
       updateAssistantMessage(
@@ -846,11 +690,13 @@ function App() {
           ? `${streamedReply}\n\n[Connection interrupted: ${messageText}]`
           : "I cannot connect to my backend. Please check whether the A.E.G.I.S. server is running."
       );
-      if (streamedReply) finishSpeechStream();
+      if (streamedReply) speaker.end();
       else setAssistantState("ERROR");
     } finally {
-      loadingRef.current = false;
-      setLoading(false);
+      if (!isStale()) {
+        loadingRef.current = false;
+        setLoading(false);
+      }
     }
   };
 
@@ -859,7 +705,7 @@ function App() {
   // ------------------------------------------
 
   const startListening = () => {
-    if (recognitionRef.current || loadingRef.current) return;
+    if (recognitionRef.current) return;
 
     const speechWindow = window as SpeechWindow;
 
@@ -874,8 +720,29 @@ function App() {
       return;
     }
 
+    cancelResponse(); // talking over an answer stops it
+
     const recognition = new SpeechRecognitionClass();
     let submitted = false;
+    let heard = "";
+
+    const clearSilenceTimer = () => {
+      if (silenceTimerRef.current !== null) {
+        window.clearTimeout(silenceTimerRef.current);
+        silenceTimerRef.current = null;
+      }
+    };
+
+    const submit = () => {
+      clearSilenceTimer();
+      if (submitted || !heard || recognitionRef.current !== recognition) return;
+      submitted = true;
+      recognitionRef.current = null;
+      recognition.stop();
+      setListening(false);
+      stopAudioMeter();
+      sendMessageRef.current(heard);
+    };
 
     recognitionRef.current = recognition;
 
@@ -892,31 +759,25 @@ function App() {
     void startAudioMeter();
 
     recognition.onresult = (event) => {
-      let finalTranscript = "";
+      if (submitted || recognitionRef.current !== recognition) return;
+      let finalText = "";
       let interim = "";
 
-      for (
-        let i = event.resultIndex;
-        i < event.results.length;
-        i++
-      ) {
+      for (let i = 0; i < event.results.length; i++) {
         const result = event.results[i];
-        const transcript = result[0].transcript;
-
-        if (result.isFinal) {
-          finalTranscript += transcript + " ";
-        } else {
-          interim += transcript;
-        }
+        if (result.isFinal) finalText += result[0].transcript + " ";
+        else interim += result[0].transcript;
       }
 
-      setInterimTranscript(interim.trim());
+      heard = `${finalText} ${interim}`.replace(/\s+/g, " ").trim();
+      setInterimTranscript(heard);
 
-      if (finalTranscript.trim() && !submitted) {
-        submitted = true;
-        recognition.stop();
-        void sendMessage(finalTranscript.trim());
-      }
+      // Do not wait for the browser's slow end-of-speech detection.
+      clearSilenceTimer();
+      silenceTimerRef.current = window.setTimeout(
+        submit,
+        interim.trim() ? SILENCE_MS : FINAL_SILENCE_MS
+      );
     };
 
     recognition.onerror = (event) => {
@@ -928,12 +789,24 @@ function App() {
       ) {
         setAssistantState("ERROR");
       }
+
+      // Retrying cannot fix a blocked or missing microphone.
+      if (["not-allowed", "service-not-allowed", "audio-capture"].includes(event.error)) {
+        manualStopRef.current = true;
+        handsFreeRef.current = false;
+        setHandsFree(false);
+      }
     };
 
     recognition.onend = () => {
-      if (recognitionRef.current === recognition) {
-        recognitionRef.current = null;
+      // Ignore sessions that were already submitted or manually stopped.
+      if (submitted || recognitionRef.current !== recognition) return;
+      if (heard && !manualStopRef.current) {
+        submit();
+        return;
       }
+      clearSilenceTimer();
+      recognitionRef.current = null;
 
       setListening(false);
       stopAudioMeter();
@@ -975,6 +848,8 @@ function App() {
     assistantSpeakingRef.current = false;
     setHandsFree(false);
 
+    cancelResponse();
+    if (silenceTimerRef.current !== null) window.clearTimeout(silenceTimerRef.current);
     clearRestartTimer();
 
     recognitionRef.current?.stop();
@@ -1006,6 +881,8 @@ function App() {
     } else {
       manualStopRef.current = true;
       assistantSpeakingRef.current = false;
+      cancelResponse();
+      if (silenceTimerRef.current !== null) window.clearTimeout(silenceTimerRef.current);
       clearRestartTimer();
 
       if (recognitionRef.current) {
@@ -1018,6 +895,26 @@ function App() {
       setAssistantState("STANDBY");
     }
   };
+
+  useEffect(() => {
+    sendMessageRef.current = (text) => void sendMessage(text);
+    startListeningRef.current = startListening;
+  });
+
+  // Press Escape to silence A.E.G.I.S.
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      cancelResponse();
+      if (handsFreeRef.current) {
+        window.setTimeout(() => {
+          if (handsFreeRef.current) startListeningRef.current();
+        }, 300);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [cancelResponse]);
 
   // ------------------------------------------
   // GREETING
@@ -1373,7 +1270,6 @@ function App() {
                     ? stopListening()
                     : startListening()
                 }
-                disabled={loading}
               >
                 <span className="mic-symbol">
                   {listening ? "■" : "🎙"}
