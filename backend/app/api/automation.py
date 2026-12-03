@@ -9,7 +9,7 @@ from app.automation.desktop import (
     open_website,
 )
 
-# Create the API router.
+
 router = APIRouter(
     prefix="/api/automation",
     tags=["Automation"],
@@ -33,14 +33,8 @@ async def execute_automation(request: AutomationRequest):
         if request.action == "open_app":
             result = open_application(request.target)
 
-        elif request.action == "open_website":
-            result = open_website(request.target)
-
         else:
-            raise HTTPException(
-                status_code=400,
-                detail="Unsupported automation action.",
-            )
+            result = open_website(request.target)
 
         return result
 
