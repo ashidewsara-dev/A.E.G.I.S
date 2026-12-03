@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import json
+import time
 from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Query
@@ -48,9 +50,9 @@ async def chat(request: ChatRequest):
     if automation_intent:
         try:
             if automation_intent["action"] == "open_app":
-                action_result = open_application(automation_intent["target"])
+                action_result = await asyncio.to_thread(open_application, automation_intent["target"])
             elif automation_intent["action"] == "open_website":
-                action_result = open_website(automation_intent["target"])
+                action_result = await asyncio.to_thread(open_website, automation_intent["target"])
             else:
                 raise ValueError("Unsupported automation action.")
             result = {"assistant_response": action_result["message"], "provider": "automation", "model": "A.E.G.I.S. Automation Engine", "mode": request.mode, "automation": action_result}
@@ -78,9 +80,9 @@ async def chat_stream(request: ChatRequest):
         if automation_intent:
             try:
                 if automation_intent["action"] == "open_app":
-                    action_result = open_application(automation_intent["target"])
+                    action_result = await asyncio.to_thread(open_application, automation_intent["target"])
                 elif automation_intent["action"] == "open_website":
-                    action_result = open_website(automation_intent["target"])
+                    action_result = await asyncio.to_thread(open_website, automation_intent["target"])
                 else:
                     raise ValueError("Unsupported automation action.")
                 result = {"message": action_result["message"], "provider": "automation", "model": "A.E.G.I.S. Automation Engine"}
@@ -96,14 +98,29 @@ async def chat_stream(request: ChatRequest):
                 yield f"data: {json.dumps({'type': 'error', 'message': result['message']})}\n\n"
             return
 
-        async for item in stream_response(request.message, request.mode, history):
-            if item.get("type") == "token":
-                full_response.append(item["text"])
-            elif item.get("type") == "done":
-                answer = "".join(full_response).strip()
-                if answer:
-                    save_message(conversation_id, "assistant", answer)
-            yield f"data: {json.dumps(item, ensure_ascii=False)}\n\n"
+        started = time.perf_counter()
+        provider = "unknown"
+        saved = False
+        try:
+            async for item in stream_response(request.message, request.mode, history):
+                if item.get("type") == "meta":
+                    provider = item.get("provider", provider)
+                elif item.get("type") == "token":
+                    if not full_response:
+                        print(f"[timing] {provider}: first words after {time.perf_counter() - started:.1f}s")
+                    full_response.append(item["text"])
+                elif item.get("type") == "done":
+                    print(f"[timing] {provider}: complete after {time.perf_counter() - started:.1f}s")
+                    answer = "".join(full_response).strip()
+                    if answer:
+                        save_message(conversation_id, "assistant", answer)
+                        saved = True
+                yield f"data: {json.dumps(item, ensure_ascii=False)}\n\n"
+        finally:
+            # Keep what was already said if the user interrupts the answer.
+            answer = "".join(full_response).strip()
+            if answer and not saved:
+                save_message(conversation_id, "assistant", answer)
 
     return StreamingResponse(
         event_stream(),
