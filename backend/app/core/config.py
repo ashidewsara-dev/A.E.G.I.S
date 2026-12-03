@@ -50,6 +50,13 @@ class Settings:
         os.getenv("CHAT_HISTORY_CHARS_PER_MESSAGE", "2500")
     )
 
+    # JARVIS-inspired voice services. Edge TTS requires an internet connection.
+    tts_voice: str = os.getenv("AEGIS_TTS_VOICE", "en-US-GuyNeural").strip()
+    tts_max_characters: int = int(os.getenv("AEGIS_TTS_MAX_CHARACTERS", "2000"))
+    stt_model: str = os.getenv("AEGIS_STT_MODEL", "base").strip()
+    stt_language: str = os.getenv("AEGIS_STT_LANGUAGE", "en").strip()
+    stt_max_upload_bytes: int = int(os.getenv("AEGIS_STT_MAX_UPLOAD_MB", "15")) * 1024 * 1024
+
 
 settings = Settings()
 
