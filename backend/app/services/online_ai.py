@@ -1,12 +1,9 @@
-"""Gemini cloud AI provider using Google's Interactions API.
-
-Conversation history is stored locally in SQLite. Requests use store=false so
-A.E.G.I.S. does not create a second persistent copy of chats in Gemini logs.
-"""
+"""Gemini cloud AI provider using Google's Interactions API."""
 
 from __future__ import annotations
 
-from typing import Any
+import json
+from typing import Any, AsyncIterator
 
 import httpx
 
@@ -34,41 +31,26 @@ def _build_interaction_history(
     history: list[dict[str, Any]] | None,
     current_message: str,
 ) -> list[dict[str, Any]]:
-    """Convert SQLite chat rows into the Interactions API step format."""
     steps: list[dict[str, Any]] = []
-
     for item in (history or [])[-settings.chat_history_messages :]:
         role = item.get("role")
         content = str(item.get("content", "")).strip()
         if role not in ("user", "assistant") or not content:
             continue
-
-        # Keep unusually long messages from inflating every subsequent request.
         content = content[-settings.chat_history_chars_per_message :]
-        step_type = "user_input" if role == "user" else "model_output"
-        steps.append(
-            {
-                "type": step_type,
-                "content": [{"type": "text", "text": content}],
-            }
-        )
-
-    steps.append(
-        {
-            "type": "user_input",
-            "content": [
-                {
-                    "type": "text",
-                    "text": current_message.strip(),
-                }
-            ],
-        }
-    )
+        steps.append({
+            "type": "user_input" if role == "user" else "model_output",
+            "content": [{"type": "text", "text": content}],
+        })
+    steps.append({
+        "type": "user_input",
+        "content": [{"type": "text", "text": current_message.strip()}],
+    })
     return steps
 
 
 def _extract_output_text(payload: dict[str, Any]) -> str:
-    """Extract text from the Interactions API response shape."""
+    """Extract text from the non-streaming Interactions API response shape."""
     direct_text = payload.get("output_text")
     if isinstance(direct_text, str) and direct_text.strip():
         return direct_text.strip()
@@ -77,15 +59,11 @@ def _extract_output_text(payload: dict[str, Any]) -> str:
     steps = payload.get("steps", [])
     if isinstance(steps, list):
         for step in reversed(steps):
-            if not isinstance(step, dict):
+            if not isinstance(step, dict) or step.get("type") != "model_output":
                 continue
-            if step.get("type") != "model_output":
-                continue
-
             content = step.get("content", [])
             if not isinstance(content, list):
                 continue
-
             for part in content:
                 if isinstance(part, dict) and part.get("type") == "text":
                     text = part.get("text")
@@ -93,15 +71,24 @@ def _extract_output_text(payload: dict[str, Any]) -> str:
                         chunks.append(text)
             if chunks:
                 break
-
     return "".join(chunks).strip()
 
 
-async def generate_online_response(
+def _error_detail(status: int) -> str:
+    if status in (401, 403):
+        return "Gemini rejected the API key or the project is not allowed to use this model."
+    if status == 429:
+        return "Gemini rate limit or quota reached. Check Google AI Studio usage and limits."
+    if status == 404:
+        return f"Gemini model or API endpoint was not found. Check GEMINI_MODEL ({settings.gemini_model})."
+    return f"Gemini returned HTTP {status}. Check the backend logs and API configuration."
+
+
+async def generate_online_response_stream(
     message: str,
     history: list[dict[str, Any]] | None = None,
-) -> str:
-    """Generate a context-aware response with Gemini."""
+) -> AsyncIterator[str]:
+    """Yield text deltas from the Gemini Interactions API SSE stream."""
     if not settings.gemini_api_key:
         raise GeminiConfigurationError(
             "Gemini is not configured. Add GEMINI_API_KEY to the project-root .env file."
@@ -115,56 +102,88 @@ async def generate_online_response(
             "thinking_level": settings.gemini_thinking_level,
             "max_output_tokens": settings.gemini_max_output_tokens,
         },
-        # SQLite remains the source of truth for conversation history.
         "store": False,
+        "stream": True,
     }
-
     timeout = httpx.Timeout(settings.gemini_timeout_seconds, connect=15.0)
     headers = {
         "Content-Type": "application/json",
+        "Accept": "text/event-stream",
         "x-goog-api-key": settings.gemini_api_key,
     }
+    received_text = False
 
     try:
         async with httpx.AsyncClient(timeout=timeout) as client:
-            response = await client.post(
-                settings.gemini_api_url,
-                headers=headers,
-                json=payload,
-            )
-            response.raise_for_status()
-            result = response.json()
+            async with client.stream(
+                "POST", settings.gemini_api_url, headers=headers, json=payload
+            ) as response:
+                if response.is_error:
+                    raise GeminiAPIError(_error_detail(response.status_code))
+
+                data_lines: list[str] = []
+                async for line in response.aiter_lines():
+                    if not line:
+                        if not data_lines:
+                            continue
+                        raw_data = "\n".join(data_lines)
+                        data_lines.clear()
+                        try:
+                            event = json.loads(raw_data)
+                        except json.JSONDecodeError:
+                            continue
+
+                        if event.get("event_type") == "error":
+                            error = event.get("error", {})
+                            raise GeminiAPIError(
+                                str(error.get("message") or "Gemini streaming request failed.")
+                            )
+
+                        if event.get("event_type") == "step.delta":
+                            delta = event.get("delta", {})
+                            if isinstance(delta, dict) and delta.get("type") == "text":
+                                chunk = delta.get("text")
+                                if isinstance(chunk, str) and chunk:
+                                    received_text = True
+                                    yield chunk
+                        continue
+
+                    if line.startswith("data:"):
+                        data_lines.append(line[5:].strip())
+
+                # Process a final SSE data frame even if the stream omitted its blank line.
+                if data_lines:
+                    try:
+                        event = json.loads("\n".join(data_lines))
+                        delta = event.get("delta", {})
+                        if event.get("event_type") == "step.delta" and delta.get("type") == "text":
+                            chunk = delta.get("text")
+                            if isinstance(chunk, str) and chunk:
+                                received_text = True
+                                yield chunk
+                    except (json.JSONDecodeError, AttributeError):
+                        pass
+
     except httpx.TimeoutException as exc:
-        raise GeminiAPIError(
-            "Gemini did not respond before the timeout. Please try again."
-        ) from exc
+        raise GeminiAPIError("Gemini did not respond before the timeout. Please try again.") from exc
     except httpx.ConnectError as exc:
-        raise GeminiAPIError(
-            "Could not reach the Gemini API. Check your internet connection."
-        ) from exc
-    except httpx.HTTPStatusError as exc:
-        status = exc.response.status_code
-        # Avoid echoing raw provider response bodies, which may contain details
-        # that should not be shown in the UI or logs.
-        if status in (401, 403):
-            detail = "Gemini rejected the API key or the project is not allowed to use this model."
-        elif status == 429:
-            detail = "Gemini rate limit or quota reached. Check Google AI Studio usage and limits."
-        elif status == 404:
-            detail = f"Gemini model or API endpoint was not found. Check GEMINI_MODEL ({settings.gemini_model})."
-        else:
-            detail = f"Gemini returned HTTP {status}. Check the backend logs and API configuration."
-        raise GeminiAPIError(detail) from exc
+        raise GeminiAPIError("Could not reach the Gemini API. Check your internet connection.") from exc
     except httpx.RequestError as exc:
         raise GeminiAPIError("A network error occurred while contacting Gemini.") from exc
-    except (ValueError, TypeError) as exc:
-        raise GeminiAPIError("Gemini returned an unreadable response.") from exc
 
-    answer = _extract_output_text(result)
+    if not received_text:
+        raise GeminiAPIError("Gemini completed without a text response.")
+
+
+# Keep the existing non-streaming interface available for other backend callers.
+async def generate_online_response(
+    message: str,
+    history: list[dict[str, Any]] | None = None,
+) -> str:
+    chunks: list[str] = []
+    async for chunk in generate_online_response_stream(message, history):
+        chunks.append(chunk)
+    answer = "".join(chunks).strip()
     if not answer:
-        status = result.get("status", "unknown") if isinstance(result, dict) else "unknown"
-        raise GeminiAPIError(
-            f"Gemini completed without a text response (status: {status})."
-        )
-
+        raise GeminiAPIError("Gemini completed without a text response.")
     return answer
