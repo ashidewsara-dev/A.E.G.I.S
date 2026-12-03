@@ -1,13 +1,16 @@
-"""Selects Gemini or local Qwen according to the requested AI mode."""
+"""Select Gemini or local Qwen and expose a token-streaming interface."""
 
-from typing import Any
+from __future__ import annotations
+
+from typing import Any, AsyncIterator
 
 from app.core.config import settings
-from app.services.local_ai import generate_local_response
+from app.services.local_ai import generate_local_response, generate_local_response_stream
 from app.services.online_ai import (
     GeminiAPIError,
     GeminiConfigurationError,
     generate_online_response,
+    generate_online_response_stream,
 )
 
 
@@ -35,73 +38,87 @@ async def generate_response(
     mode: str = "hybrid",
     history: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Generate a response in Local, Online, or Hybrid mode.
-
-    Local: Qwen via Ollama.
-    Online: Gemini only; failures are reported instead of silently switching.
-    Hybrid: Gemini first, then Qwen if Gemini is unavailable or fails.
-    """
+    """Existing complete-response interface retained for compatibility."""
     normalized_mode = mode.lower().strip()
-
     if normalized_mode == "local":
         try:
             return await _local_result(message, normalized_mode, history)
         except RuntimeError as error:
-            return {
-                "assistant_response": f"Local AI is unavailable. {error}",
-                "provider": "ollama_error",
-                "model": settings.ollama_model,
-                "mode": normalized_mode,
-            }
-
+            return {"assistant_response": f"Local AI is unavailable. {error}", "provider": "ollama_error", "model": settings.ollama_model, "mode": normalized_mode}
     if normalized_mode not in ("online", "hybrid"):
-        return {
-            "assistant_response": "Unsupported AI mode. Choose Local, Online, or Hybrid.",
-            "provider": "configuration_error",
-            "mode": normalized_mode,
-        }
-
+        return {"assistant_response": "Unsupported AI mode. Choose Local, Online, or Hybrid.", "provider": "configuration_error", "mode": normalized_mode}
     gemini_error: str | None = None
     if settings.gemini_api_key:
         try:
             answer = await generate_online_response(message, history)
-            return {
-                "assistant_response": answer,
-                "provider": "gemini",
-                "model": settings.gemini_model,
-                "mode": normalized_mode,
-            }
+            return {"assistant_response": answer, "provider": "gemini", "model": settings.gemini_model, "mode": normalized_mode}
         except (GeminiAPIError, GeminiConfigurationError) as error:
             gemini_error = str(error)
     else:
         gemini_error = "Gemini API key is not configured."
+    if normalized_mode == "online":
+        return {"assistant_response": f"Gemini is not available. {gemini_error} You can add GEMINI_API_KEY to the project-root .env file, or switch to Local mode.", "provider": "gemini_error" if settings.gemini_api_key else "gemini_not_configured", "model": settings.gemini_model, "mode": normalized_mode}
+    try:
+        return await _local_result(message, normalized_mode, history, fallback_reason=gemini_error)
+    except RuntimeError as local_error:
+        return {"assistant_response": f"Neither Gemini nor the local AI engine is available. Gemini: {gemini_error} Local AI: {local_error}", "provider": "hybrid_error", "mode": normalized_mode}
+
+
+async def stream_response(
+    message: str,
+    mode: str = "hybrid",
+    history: list[dict[str, Any]] | None = None,
+) -> AsyncIterator[dict[str, Any]]:
+    """Yield metadata, text chunks and completion/error events.
+
+    Hybrid mode falls back to Qwen if Gemini fails before producing any text.
+    Once Gemini has emitted text, a later stream failure is reported rather
+    than silently switching models mid-answer.
+    """
+    normalized_mode = mode.lower().strip()
+    if normalized_mode not in ("local", "online", "hybrid"):
+        yield {"type": "error", "message": "Unsupported AI mode. Choose Local, Online, or Hybrid."}
+        return
+
+    if normalized_mode == "local":
+        yield {"type": "meta", "provider": "ollama", "model": settings.ollama_model, "mode": normalized_mode}
+        try:
+            async for chunk in generate_local_response_stream(message, history):
+                yield {"type": "token", "text": chunk}
+            yield {"type": "done"}
+        except RuntimeError as error:
+            yield {"type": "error", "message": f"Local AI is unavailable. {error}"}
+        return
+
+    gemini_error: str | None = None
+    if settings.gemini_api_key:
+        iterator = generate_online_response_stream(message, history).__aiter__()
+        try:
+            first_chunk = await anext(iterator)
+        except (GeminiAPIError, GeminiConfigurationError, StopAsyncIteration) as error:
+            gemini_error = str(error) or "Gemini completed without a text response."
+        else:
+            yield {"type": "meta", "provider": "gemini", "model": settings.gemini_model, "mode": normalized_mode}
+            yield {"type": "token", "text": first_chunk}
+            try:
+                async for chunk in iterator:
+                    yield {"type": "token", "text": chunk}
+                yield {"type": "done"}
+            except GeminiAPIError as error:
+                yield {"type": "error", "message": f"Gemini stream interrupted: {error}"}
+            return
+    else:
+        gemini_error = "Gemini API key is not configured."
 
     if normalized_mode == "online":
-        return {
-            "assistant_response": (
-                f"Gemini is not available. {gemini_error} "
-                "You can add GEMINI_API_KEY to the project-root .env file, "
-                "or switch to Local mode."
-            ),
-            "provider": "gemini_error" if settings.gemini_api_key else "gemini_not_configured",
-            "model": settings.gemini_model,
-            "mode": normalized_mode,
-        }
+        yield {"type": "meta", "provider": "gemini_error" if settings.gemini_api_key else "gemini_not_configured", "model": settings.gemini_model, "mode": normalized_mode}
+        yield {"type": "error", "message": f"Gemini is not available. {gemini_error} You can add GEMINI_API_KEY to the project-root .env file, or switch to Local mode."}
+        return
 
-    # Hybrid mode tries the local engine if Gemini is not configured or fails.
+    yield {"type": "meta", "provider": "ollama_fallback", "model": settings.ollama_model, "mode": normalized_mode, "fallback_reason": gemini_error}
     try:
-        return await _local_result(
-            message,
-            normalized_mode,
-            history,
-            fallback_reason=gemini_error,
-        )
-    except RuntimeError as local_error:
-        return {
-            "assistant_response": (
-                "Neither Gemini nor the local AI engine is available. "
-                f"Gemini: {gemini_error} Local AI: {local_error}"
-            ),
-            "provider": "hybrid_error",
-            "mode": normalized_mode,
-        }
+        async for chunk in generate_local_response_stream(message, history):
+            yield {"type": "token", "text": chunk}
+        yield {"type": "done"}
+    except RuntimeError as error:
+        yield {"type": "error", "message": f"Neither Gemini nor the local AI engine is available. Gemini: {gemini_error} Local AI: {error}"}
