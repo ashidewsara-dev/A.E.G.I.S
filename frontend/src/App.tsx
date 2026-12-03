@@ -121,6 +121,15 @@ function App() {
   const loadingRef = useRef(false);
   const manualStopRef = useRef(false);
 
+  // Voice interruption and incremental speech state.
+  const assistantSpeakingRef = useRef(false);
+  const interruptionTriggeredRef = useRef(false);
+  const audioMeterGenerationRef = useRef(0);
+  const speechQueueRef = useRef<string[]>([]);
+  const speechPendingTextRef = useRef("");
+  const speechUtteranceActiveRef = useRef(false);
+  const speechStreamFinishedRef = useRef(false);
+
   // ------------------------------------------
   // CLOCK
   // ------------------------------------------
@@ -361,6 +370,9 @@ function App() {
   // ------------------------------------------
 
   const stopAudioMeter = () => {
+    // Invalidate any getUserMedia request that has not completed yet.
+    audioMeterGenerationRef.current += 1;
+
     if (animationFrameRef.current !== null) {
       window.cancelAnimationFrame(animationFrameRef.current);
       animationFrameRef.current = null;
@@ -386,10 +398,22 @@ function App() {
   const startAudioMeter = async () => {
     try {
       if (!navigator.mediaDevices?.getUserMedia) return;
+      if (audioStreamRef.current) return;
 
+      const requestGeneration = ++audioMeterGenerationRef.current;
       const stream = await navigator.mediaDevices.getUserMedia({
-        audio: true,
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
       });
+
+      // The user may have stopped the microphone while permission was pending.
+      if (requestGeneration !== audioMeterGenerationRef.current) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
 
       audioStreamRef.current = stream;
 
@@ -407,6 +431,7 @@ function App() {
       await audioContext.resume();
 
       const data = new Uint8Array(analyser.fftSize);
+      let speechFrames = 0;
 
       const updateMeter = () => {
         analyser.getByteTimeDomainData(data);
@@ -420,6 +445,42 @@ function App() {
 
         const rms = Math.sqrt(sum / data.length);
         setVoiceLevel(Math.min(100, Math.round(rms * 180)));
+
+        // While A.E.G.I.S. is speaking, listen for sustained user speech.
+        // Browser echo cancellation helps reduce false triggers from the speakers.
+        if (assistantSpeakingRef.current && handsFreeRef.current) {
+          if (rms > 0.08) {
+            speechFrames += 1;
+          } else {
+            speechFrames = 0;
+          }
+
+          // About 200 ms of continuous microphone activity.
+          if (speechFrames >= 12 && !interruptionTriggeredRef.current) {
+            interruptionTriggeredRef.current = true;
+            assistantSpeakingRef.current = false;
+
+            // Stop the current spoken response immediately.
+            window.speechSynthesis.cancel();
+            stopAudioMeter();
+            setAssistantState("LISTENING");
+
+            // Give the browser a moment to release the audio output before
+            // starting SpeechRecognition again.
+            window.setTimeout(() => {
+              if (
+                handsFreeRef.current &&
+                !manualStopRef.current &&
+                !loadingRef.current &&
+                !recognitionRef.current
+              ) {
+                void startListening();
+              }
+            }, 250);
+
+            return;
+          }
+        }
 
         animationFrameRef.current =
           window.requestAnimationFrame(updateMeter);
@@ -460,65 +521,141 @@ function App() {
   };
 
   // ------------------------------------------
-  // TEXT TO SPEECH
+  // INCREMENTAL TEXT TO SPEECH
   // ------------------------------------------
 
-  const speakResponse = (text: string) => {
-    if (!("speechSynthesis" in window)) {
-      if (handsFreeRef.current) {
-        scheduleHandsFreeRestart();
-      } else {
-        setAssistantState("STANDBY");
-      }
+  const finishSpeechPlayback = () => {
+    speechUtteranceActiveRef.current = false;
+    assistantSpeakingRef.current = false;
+    stopAudioMeter();
 
+    if (interruptionTriggeredRef.current) {
+      // The user interrupted. Do not resume the old response.
+      if (handsFreeRef.current) scheduleHandsFreeRestart(300);
+      else setAssistantState("STANDBY");
       return;
     }
 
-    window.speechSynthesis.cancel();
+    if (handsFreeRef.current) {
+      scheduleHandsFreeRestart();
+    } else {
+      setAssistantState("STANDBY");
+    }
+  };
 
-    const utterance = new SpeechSynthesisUtterance(text);
+  const playNextSpeechChunk = () => {
+    if (speechUtteranceActiveRef.current || interruptionTriggeredRef.current) return;
 
+    const nextText = speechQueueRef.current.shift();
+    if (!nextText) {
+      if (speechStreamFinishedRef.current) finishSpeechPlayback();
+      return;
+    }
+
+    if (!("speechSynthesis" in window)) {
+      speechQueueRef.current = [];
+      if (speechStreamFinishedRef.current) finishSpeechPlayback();
+      return;
+    }
+
+    const utterance = new SpeechSynthesisUtterance(nextText);
     utterance.lang = "en-US";
     utterance.rate = 0.95;
     utterance.pitch = 0.85;
     utterance.volume = 1;
 
     const voices = window.speechSynthesis.getVoices();
-
     const selectedVoice =
-      voices.find((voice) =>
-        /david|mark|guy|daniel|james|alex|tom/i.test(voice.name)
-      ) ??
-      voices.find((voice) =>
-        voice.lang.toLowerCase().startsWith("en")
-      );
-
-    if (selectedVoice) {
-      utterance.voice = selectedVoice;
-    }
+      voices.find((voice) => /david|mark|guy|daniel|james|alex|tom/i.test(voice.name)) ??
+      voices.find((voice) => voice.lang.toLowerCase().startsWith("en"));
+    if (selectedVoice) utterance.voice = selectedVoice;
 
     utterance.onstart = () => {
+      speechUtteranceActiveRef.current = true;
+      assistantSpeakingRef.current = true;
       setAssistantState("SPEAKING");
+      if (handsFreeRef.current) void startAudioMeter();
     };
 
     utterance.onend = () => {
-      if (handsFreeRef.current) {
-        scheduleHandsFreeRestart();
+      speechUtteranceActiveRef.current = false;
+      assistantSpeakingRef.current = false;
+      if (interruptionTriggeredRef.current) return;
+      // Keep the microphone meter alive between queued sentences.
+      if (speechQueueRef.current.length > 0) {
+        playNextSpeechChunk();
+      } else if (speechStreamFinishedRef.current) {
+        finishSpeechPlayback();
       } else {
-        setAssistantState("STANDBY");
+        setAssistantState("THINKING");
       }
     };
 
-    utterance.onerror = () => {
-      if (handsFreeRef.current) {
-        scheduleHandsFreeRestart();
-      } else {
-        setAssistantState("STANDBY");
-      }
+    utterance.onerror = (event) => {
+      console.warn("Speech synthesis error:", event.error);
+      speechUtteranceActiveRef.current = false;
+      assistantSpeakingRef.current = false;
+      if (interruptionTriggeredRef.current) return;
+      if (speechQueueRef.current.length > 0) playNextSpeechChunk();
+      else if (speechStreamFinishedRef.current) finishSpeechPlayback();
+      else setAssistantState("THINKING");
     };
 
+    speechUtteranceActiveRef.current = true;
     setAssistantState("SPEAKING");
+    // Chrome can leave speech synthesis paused after tab/device state changes.
+    // Resume immediately before enqueueing the first phrase.
+    window.speechSynthesis.resume();
     window.speechSynthesis.speak(utterance);
+  };
+
+  // Queue complete sentences as soon as they arrive from the language model.
+  const queueSpeechText = (incomingText: string) => {
+    if (interruptionTriggeredRef.current || !incomingText) return;
+    speechPendingTextRef.current += incomingText;
+
+    while (true) {
+      const match = speechPendingTextRef.current.match(/^([\s\S]*?[.!?。！？])(?:\s+|$)/);
+      if (match) {
+        const sentence = match[1].trim();
+        speechPendingTextRef.current = speechPendingTextRef.current.slice(match[0].length);
+        if (sentence) speechQueueRef.current.push(sentence);
+        continue;
+      }
+
+      // Start speaking before the model finishes a long first sentence.
+      // Prefer a natural pause (comma/semicolon/colon); otherwise split at a
+      // nearby word boundary so the first spoken phrase starts sooner.
+      if (speechPendingTextRef.current.length >= 72) {
+        const pending = speechPendingTextRef.current;
+        const punctuationMatches = [...pending.slice(0, 82).matchAll(/[,;:]/g)];
+        const punctuationAt = punctuationMatches.length
+          ? punctuationMatches[punctuationMatches.length - 1].index
+          : -1;
+        const splitAt = punctuationAt >= 42
+          ? punctuationAt + 1
+          : pending.lastIndexOf(" ", 72);
+
+        if (splitAt >= 42) {
+          speechQueueRef.current.push(pending.slice(0, splitAt).trim());
+          speechPendingTextRef.current = pending.slice(splitAt).trimStart();
+          continue;
+        }
+      }
+      break;
+    }
+
+    if (speechQueueRef.current.length > 0) playNextSpeechChunk();
+  };
+
+  const finishSpeechStream = () => {
+    speechStreamFinishedRef.current = true;
+    const remainder = speechPendingTextRef.current.trim();
+    speechPendingTextRef.current = "";
+    if (remainder && !interruptionTriggeredRef.current) {
+      speechQueueRef.current.push(remainder);
+    }
+    if (!speechUtteranceActiveRef.current) playNextSpeechChunk();
   };
 
   // ------------------------------------------
@@ -527,102 +664,122 @@ function App() {
 
   const sendMessage = async (voiceMessage?: string) => {
     const text = (voiceMessage ?? message).trim();
-
     if (!text || loadingRef.current) return;
 
     loadingRef.current = true;
-
     setLoading(true);
+    speechQueueRef.current = [];
+    speechPendingTextRef.current = "";
+    speechUtteranceActiveRef.current = false;
+    speechStreamFinishedRef.current = false;
+    interruptionTriggeredRef.current = false;
+    assistantSpeakingRef.current = false;
+    window.speechSynthesis?.cancel();
     setAssistantState("THINKING");
     setInterimTranscript("");
-
     setMessages((previous) => [
       ...previous,
       { role: "user", content: text },
+      { role: "assistant", content: "" },
     ]);
-
     setMessage("");
 
+    let streamedReply = "";
+    let streamError = "";
+
+    const updateAssistantMessage = (content: string) => {
+      setMessages((previous) => {
+        const updated = [...previous];
+        const lastIndex = updated.length - 1;
+        if (lastIndex >= 0 && updated[lastIndex].role === "assistant") {
+          updated[lastIndex] = { ...updated[lastIndex], content };
+        }
+        return updated;
+      });
+    };
+
     try {
-      let response = await fetch(API_URL, {
+      let response = await fetch(`${API_URL}stream`, {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          message: text,
-          mode,
-          conversation_id: conversationId,
-        }),
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ message: text, mode, conversation_id: conversationId }),
       });
 
-      // Start a new session if the saved ID no longer exists.
+      // Start a fresh conversation if the previously saved ID no longer exists.
       if (response.status === 404 && conversationId) {
         setConversationId(null);
-
-        try {
-          localStorage.removeItem(STORAGE_KEY);
-        } catch (error) {
+        try { localStorage.removeItem(STORAGE_KEY); } catch (error) {
           console.warn("Unable to clear saved ID:", error);
         }
-
-        response = await fetch(API_URL, {
+        response = await fetch(`${API_URL}stream`, {
           method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({
-            message: text,
-            mode,
-            conversation_id: null,
-          }),
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ message: text, mode, conversation_id: null }),
         });
       }
 
-      if (!response.ok) {
-        throw new Error(`Backend error: ${response.status}`);
-      }
+      if (!response.ok) throw new Error(`Backend error: ${response.status}`);
+      if (!response.body) throw new Error("The backend did not provide a streaming response.");
 
-      const data = await response.json();
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
 
-      if (typeof data.conversation_id === "string") {
-        setConversationId(data.conversation_id);
+      const processEvent = (rawEvent: string) => {
+        const dataLine = rawEvent.split("\n").find((line) => line.startsWith("data:"));
+        if (!dataLine) return;
+        const payload = JSON.parse(dataLine.slice(5).trim());
 
-        try {
-          localStorage.setItem(STORAGE_KEY, data.conversation_id);
-        } catch (error) {
-          console.warn("Unable to save conversation ID:", error);
+        if (payload.type === "conversation" && typeof payload.conversation_id === "string") {
+          setConversationId(payload.conversation_id);
+          try { localStorage.setItem(STORAGE_KEY, payload.conversation_id); } catch (error) {
+            console.warn("Unable to save conversation ID:", error);
+          }
+        } else if (payload.type === "meta") {
+          setProvider(payload.provider ?? "unknown");
+        } else if (payload.type === "token" && typeof payload.text === "string") {
+          streamedReply += payload.text;
+          updateAssistantMessage(streamedReply);
+          queueSpeechText(payload.text);
+        } else if (payload.type === "error") {
+          streamError = payload.message || "The AI stream encountered an error.";
+        }
+      };
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const events = buffer.split("\n\n");
+        buffer = events.pop() ?? "";
+        for (const event of events) {
+          if (event.trim()) processEvent(event);
         }
       }
+      buffer += decoder.decode();
+      if (buffer.trim()) processEvent(buffer);
 
-      const reply =
-        typeof data.assistant_response === "string"
-          ? data.assistant_response
-          : "I received an empty response from my AI engine.";
-
-      setProvider(data.provider ?? "unknown");
-
-      setMessages((previous) => [
-        ...previous,
-        { role: "assistant", content: reply },
-      ]);
+      if (streamError && !streamedReply) throw new Error(streamError);
+      if (streamError) {
+        updateAssistantMessage(`${streamedReply}\n\n[Streaming interrupted: ${streamError}]`);
+      }
+      if (!streamedReply && !streamError) {
+        streamedReply = "I received an empty response from my AI engine.";
+        updateAssistantMessage(streamedReply);
+      }
 
       void loadConversations();
-
-      speakResponse(reply);
+      finishSpeechStream();
     } catch (error) {
-      console.error("A.E.G.I.S. connection error:", error);
-
-      setMessages((previous) => [
-        ...previous,
-        {
-          role: "assistant",
-          content:
-            "I cannot connect to my backend. Please check whether the A.E.G.I.S. server is running.",
-        },
-      ]);
-
-      setAssistantState("ERROR");
+      console.error("A.E.G.I.S. streaming connection error:", error);
+      const messageText = error instanceof Error ? error.message : "Unknown streaming error.";
+      updateAssistantMessage(
+        streamedReply
+          ? `${streamedReply}\n\n[Connection interrupted: ${messageText}]`
+          : "I cannot connect to my backend. Please check whether the A.E.G.I.S. server is running."
+      );
+      if (streamedReply) finishSpeechStream();
+      else setAssistantState("ERROR");
     } finally {
       loadingRef.current = false;
       setLoading(false);
@@ -747,6 +904,7 @@ function App() {
 
     // Manual microphone stop also turns off hands-free mode.
     handsFreeRef.current = false;
+    assistantSpeakingRef.current = false;
     setHandsFree(false);
 
     clearRestartTimer();
@@ -779,6 +937,7 @@ function App() {
       }
     } else {
       manualStopRef.current = true;
+      assistantSpeakingRef.current = false;
       clearRestartTimer();
 
       if (recognitionRef.current) {
