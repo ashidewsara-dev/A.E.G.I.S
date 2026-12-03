@@ -19,7 +19,7 @@ class Settings:
 
     # Gemini is the cloud provider. Keep the key on the backend only.
     gemini_api_key: str = os.getenv("GEMINI_API_KEY", "").strip()
-    gemini_model: str = os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip()
+    gemini_model: str = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
     gemini_api_url: str = os.getenv(
         "GEMINI_API_URL",
         "https://generativelanguage.googleapis.com/v1beta/interactions",
@@ -28,11 +28,18 @@ class Settings:
         os.getenv("GEMINI_TIMEOUT_SECONDS", "90")
     )
     gemini_max_output_tokens: int = int(
-        os.getenv("GEMINI_MAX_OUTPUT_TOKENS", "700")
+        os.getenv("GEMINI_MAX_OUTPUT_TOKENS", "500")
     )
-    gemini_thinking_level: str = os.getenv(
-        "GEMINI_THINKING_LEVEL", "low"
-    ).strip()
+    # Empty means automatic: "minimal" for Flash-Lite, "low" for other models.
+    gemini_thinking_level: str = os.getenv("GEMINI_THINKING_LEVEL", "").strip()
+    # Hybrid mode switches to the local model if Gemini is silent this long.
+    gemini_first_token_timeout: float = float(
+        os.getenv("GEMINI_FIRST_TOKEN_TIMEOUT", "6")
+    )
+    # After a Gemini failure, Hybrid goes straight to local for this long.
+    gemini_cooldown_seconds: float = float(
+        os.getenv("GEMINI_COOLDOWN_SECONDS", "60")
+    )
 
     # Ollama remains available for local-only use and offline fallback.
     ollama_base_url: str = os.getenv(
@@ -42,20 +49,16 @@ class Settings:
     ollama_timeout_seconds: float = float(
         os.getenv("OLLAMA_TIMEOUT_SECONDS", "180")
     )
-    ollama_keep_alive: str = os.getenv("OLLAMA_KEEP_ALIVE", "10m").strip()
+    ollama_keep_alive: str = os.getenv("OLLAMA_KEEP_ALIVE", "30m").strip()
+
+    ollama_num_ctx: int = int(os.getenv("OLLAMA_NUM_CTX", "2048"))
+    ollama_num_predict: int = int(os.getenv("OLLAMA_NUM_PREDICT", "200"))
 
     default_ai_mode: str = os.getenv("DEFAULT_AI_MODE", "hybrid").strip()
-    chat_history_messages: int = int(os.getenv("CHAT_HISTORY_MESSAGES", "8"))
+    chat_history_messages: int = int(os.getenv("CHAT_HISTORY_MESSAGES", "6"))
     chat_history_chars_per_message: int = int(
-        os.getenv("CHAT_HISTORY_CHARS_PER_MESSAGE", "2500")
+        os.getenv("CHAT_HISTORY_CHARS_PER_MESSAGE", "600")
     )
-
-    # JARVIS-inspired voice services. Edge TTS requires an internet connection.
-    tts_voice: str = os.getenv("AEGIS_TTS_VOICE", "en-US-GuyNeural").strip()
-    tts_max_characters: int = int(os.getenv("AEGIS_TTS_MAX_CHARACTERS", "2000"))
-    stt_model: str = os.getenv("AEGIS_STT_MODEL", "base").strip()
-    stt_language: str = os.getenv("AEGIS_STT_LANGUAGE", "en").strip()
-    stt_max_upload_bytes: int = int(os.getenv("AEGIS_STT_MAX_UPLOAD_MB", "15")) * 1024 * 1024
 
 
 settings = Settings()
