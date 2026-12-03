@@ -8,13 +8,16 @@ from typing import Any, AsyncIterator
 import httpx
 
 from app.core.config import settings
+from app.services.http import get_client
 
 
 LOCAL_SYSTEM_PROMPT = (
     "You are A.E.G.I.S., a helpful personal AI assistant. "
     "Be friendly, accurate, and concise. Use previous conversation "
     "messages when relevant. Never claim to have performed a computer "
-    "action unless an approved A.E.G.I.S. automation tool confirms it."
+    "action unless an approved A.E.G.I.S. automation tool confirms it. "
+    "Your answers are spoken aloud: start with a short sentence, use plain "
+    "text, and answer in at most three sentences unless asked for detail."
 )
 
 
@@ -36,6 +39,38 @@ def _build_messages(
     return messages
 
 
+def _options() -> dict[str, Any]:
+    return {
+        "temperature": 0.6,
+        "num_ctx": settings.ollama_num_ctx,
+        "num_predict": settings.ollama_num_predict,
+    }
+
+
+async def warm_up_local_model() -> None:
+    """Load Qwen at startup so the first question does not pay the loading time."""
+    payload = {
+        "model": settings.ollama_model,
+        "messages": [
+            {"role": "system", "content": LOCAL_SYSTEM_PROMPT},
+            {"role": "user", "content": "hi"},
+        ],
+        "stream": False,
+        "keep_alive": settings.ollama_keep_alive,
+        "options": {**_options(), "num_predict": 1},
+    }
+    try:
+        response = await get_client().post(
+            f"{settings.ollama_base_url}/api/chat",
+            json=payload,
+            timeout=settings.ollama_timeout_seconds,
+        )
+        response.raise_for_status()
+        print("Local model is loaded and ready.")
+    except httpx.HTTPError as error:
+        print(f"Local model warm-up skipped: {error!r}")
+
+
 async def generate_local_response_stream(
     message: str,
     history: list[dict[str, Any]] | None = None,
@@ -46,31 +81,31 @@ async def generate_local_response_stream(
         "messages": _build_messages(message, history),
         "stream": True,
         "keep_alive": settings.ollama_keep_alive,
-        "options": {"temperature": 0.6, "num_ctx": 2048, "num_predict": 256},
+        "options": _options(),
     }
     timeout = httpx.Timeout(settings.ollama_timeout_seconds, connect=10.0)
     received_text = False
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            async with client.stream(
-                "POST", f"{settings.ollama_base_url}/api/chat", json=payload
-            ) as response:
-                response.raise_for_status()
-                async for line in response.aiter_lines():
-                    if not line:
-                        continue
-                    try:
-                        item = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    if item.get("error"):
-                        raise RuntimeError(str(item["error"]))
-                    content = item.get("message", {}).get("content", "")
-                    if isinstance(content, str) and content:
-                        received_text = True
-                        yield content
-                    if item.get("done"):
-                        break
+        async with get_client().stream(
+            "POST", f"{settings.ollama_base_url}/api/chat", json=payload,
+            timeout=timeout,
+        ) as response:
+            response.raise_for_status()
+            async for line in response.aiter_lines():
+                if not line:
+                    continue
+                try:
+                    item = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if item.get("error"):
+                    raise RuntimeError(str(item["error"]))
+                content = item.get("message", {}).get("content", "")
+                if isinstance(content, str) and content:
+                    received_text = True
+                    yield content
+                if item.get("done"):
+                    break
     except httpx.ConnectError as exc:
         raise RuntimeError(
             "Cannot connect to Ollama. Start the Ollama application and try again."
