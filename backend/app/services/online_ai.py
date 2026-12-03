@@ -8,6 +8,7 @@ from typing import Any, AsyncIterator
 import httpx
 
 from app.core.config import settings
+from app.services.http import get_client
 
 
 SYSTEM_INSTRUCTION = """You are A.E.G.I.S. (Artificially Enhanced Guidance and Intelligent Support),
@@ -15,8 +16,16 @@ a helpful personal AI assistant. Be accurate, friendly, and clear. Give direct
 answers first, then useful detail. When you are unsure, say so. Do not claim to
 have performed actions on the user's computer unless an approved A.E.G.I.S. tool
 has actually executed and confirmed the action. Never ask the user to reveal API
-keys, passwords, or other secrets in chat.
+keys, passwords, or other secrets in chat. Your answers are spoken aloud: start
+with a short sentence, use plain text without Markdown, and keep it to a few
+sentences unless the user asks for detail.
 """.strip()
+
+
+def _thinking_level() -> str:
+    if settings.gemini_thinking_level:
+        return settings.gemini_thinking_level
+    return "minimal" if "flash-lite" in settings.gemini_model else "low"
 
 
 class GeminiConfigurationError(RuntimeError):
@@ -99,7 +108,7 @@ async def generate_online_response_stream(
         "input": _build_interaction_history(history, message),
         "system_instruction": SYSTEM_INSTRUCTION,
         "generation_config": {
-            "thinking_level": settings.gemini_thinking_level,
+            "thinking_level": _thinking_level(),
             "max_output_tokens": settings.gemini_max_output_tokens,
         },
         "store": False,
@@ -114,55 +123,55 @@ async def generate_online_response_stream(
     received_text = False
 
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            async with client.stream(
-                "POST", settings.gemini_api_url, headers=headers, json=payload
-            ) as response:
-                if response.is_error:
-                    raise GeminiAPIError(_error_detail(response.status_code))
+        async with get_client().stream(
+            "POST", settings.gemini_api_url, headers=headers, json=payload,
+            timeout=timeout,
+        ) as response:
+            if response.is_error:
+                raise GeminiAPIError(_error_detail(response.status_code))
 
-                data_lines: list[str] = []
-                async for line in response.aiter_lines():
-                    if not line:
-                        if not data_lines:
-                            continue
-                        raw_data = "\n".join(data_lines)
-                        data_lines.clear()
-                        try:
-                            event = json.loads(raw_data)
-                        except json.JSONDecodeError:
-                            continue
-
-                        if event.get("event_type") == "error":
-                            error = event.get("error", {})
-                            raise GeminiAPIError(
-                                str(error.get("message") or "Gemini streaming request failed.")
-                            )
-
-                        if event.get("event_type") == "step.delta":
-                            delta = event.get("delta", {})
-                            if isinstance(delta, dict) and delta.get("type") == "text":
-                                chunk = delta.get("text")
-                                if isinstance(chunk, str) and chunk:
-                                    received_text = True
-                                    yield chunk
+            data_lines: list[str] = []
+            async for line in response.aiter_lines():
+                if not line:
+                    if not data_lines:
+                        continue
+                    raw_data = "\n".join(data_lines)
+                    data_lines.clear()
+                    try:
+                        event = json.loads(raw_data)
+                    except json.JSONDecodeError:
                         continue
 
-                    if line.startswith("data:"):
-                        data_lines.append(line[5:].strip())
+                    if event.get("event_type") == "error":
+                        error = event.get("error", {})
+                        raise GeminiAPIError(
+                            str(error.get("message") or "Gemini streaming request failed.")
+                        )
 
-                # Process a final SSE data frame even if the stream omitted its blank line.
-                if data_lines:
-                    try:
-                        event = json.loads("\n".join(data_lines))
+                    if event.get("event_type") == "step.delta":
                         delta = event.get("delta", {})
-                        if event.get("event_type") == "step.delta" and delta.get("type") == "text":
+                        if isinstance(delta, dict) and delta.get("type") == "text":
                             chunk = delta.get("text")
                             if isinstance(chunk, str) and chunk:
                                 received_text = True
                                 yield chunk
-                    except (json.JSONDecodeError, AttributeError):
-                        pass
+                    continue
+
+                if line.startswith("data:"):
+                    data_lines.append(line[5:].strip())
+
+            # Process a final SSE data frame even if the stream omitted its blank line.
+            if data_lines:
+                try:
+                    event = json.loads("\n".join(data_lines))
+                    delta = event.get("delta", {})
+                    if event.get("event_type") == "step.delta" and delta.get("type") == "text":
+                        chunk = delta.get("text")
+                        if isinstance(chunk, str) and chunk:
+                            received_text = True
+                            yield chunk
+                except (json.JSONDecodeError, AttributeError):
+                    pass
 
     except httpx.TimeoutException as exc:
         raise GeminiAPIError("Gemini did not respond before the timeout. Please try again.") from exc
