@@ -8,6 +8,7 @@ from typing import Any, AsyncIterator
 import httpx
 
 from app.core.config import settings
+from app.core.context import context_text
 from app.services.http import get_client
 
 
@@ -83,6 +84,20 @@ def _extract_output_text(payload: dict[str, Any]) -> str:
     return "".join(chunks).strip()
 
 
+def _collect_sources(node: Any, found: dict[str, Any]) -> None:
+    """Gather citations and Google's search suggestions from a stream event."""
+    if isinstance(node, dict):
+        if node.get("type") == "url_citation" and str(node.get("url", "")).startswith("https://"):
+            found.setdefault("sources", {})[node["url"]] = str(node.get("title") or "source")
+        if isinstance(node.get("search_suggestions"), str):
+            found["suggestions"] = node["search_suggestions"]
+        for value in node.values():
+            _collect_sources(value, found)
+    elif isinstance(node, list):
+        for value in node:
+            _collect_sources(value, found)
+
+
 def _error_detail(status: int) -> str:
     if status in (401, 403):
         return "Gemini rejected the API key or the project is not allowed to use this model."
@@ -96,8 +111,9 @@ def _error_detail(status: int) -> str:
 async def generate_online_response_stream(
     message: str,
     history: list[dict[str, Any]] | None = None,
+    found: dict[str, Any] | None = None,
 ) -> AsyncIterator[str]:
-    """Yield text deltas from the Gemini Interactions API SSE stream."""
+    """Yield text deltas. Passing a "found" dict turns on Google Search."""
     if not settings.gemini_api_key:
         raise GeminiConfigurationError(
             "Gemini is not configured. Add GEMINI_API_KEY to the project-root .env file."
@@ -106,7 +122,7 @@ async def generate_online_response_stream(
     payload = {
         "model": settings.gemini_model,
         "input": _build_interaction_history(history, message),
-        "system_instruction": SYSTEM_INSTRUCTION,
+        "system_instruction": SYSTEM_INSTRUCTION + context_text(),
         "generation_config": {
             "thinking_level": _thinking_level(),
             "max_output_tokens": settings.gemini_max_output_tokens,
@@ -114,6 +130,8 @@ async def generate_online_response_stream(
         "store": False,
         "stream": True,
     }
+    if found is not None:
+        payload["tools"] = [{"type": "google_search"}]
     timeout = httpx.Timeout(settings.gemini_timeout_seconds, connect=15.0)
     headers = {
         "Content-Type": "application/json",
@@ -141,6 +159,9 @@ async def generate_online_response_stream(
                         event = json.loads(raw_data)
                     except json.JSONDecodeError:
                         continue
+
+                    if found is not None:
+                        _collect_sources(event, found)
 
                     if event.get("event_type") == "error":
                         error = event.get("error", {})
