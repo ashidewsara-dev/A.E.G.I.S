@@ -7,12 +7,16 @@ from urllib.parse import quote, urlparse
 
 APP_ALIASES = {
     "notepad": "notepad",
+    "vs code": "vscode",
+    "vscode": "vscode",
+    "visual studio code": "vscode",
     "calculator": "calculator",
     "calc": "calculator",
     "paint": "paint",
     "file explorer": "file_explorer",
     "explorer": "file_explorer",
     "task manager": "task_manager",
+    "snipping tool": "snipping_tool",
 }
 
 WEBSITE_ALIASES = {
@@ -24,6 +28,11 @@ WEBSITE_ALIASES = {
     "gmail": "https://mail.google.com",
     "chatgpt": "https://chatgpt.com",
     "reddit": "https://www.reddit.com",
+    "whatsapp": "https://web.whatsapp.com",
+    "facebook": "https://www.facebook.com",
+    "linkedin": "https://www.linkedin.com",
+    "google drive": "https://drive.google.com",
+    "google maps": "https://maps.google.com",
 }
 
 
