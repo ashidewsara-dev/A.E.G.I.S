@@ -7,6 +7,7 @@
 export type SpeakerEvents = {
   onStart: () => void; // first audio of an answer has begun
   onIdle: () => void; // whole answer has been spoken
+  onWord?: () => void; // the voice began another word
 };
 
 const FIRST_MIN = 12; // earliest comma break for the first phrase
@@ -63,6 +64,7 @@ function pickVoice(): SpeechSynthesisVoice | undefined {
 }
 
 export class Speaker {
+  muted = false;
   private buffer = "";
   private queue: string[] = [];
   private current: SpeechSynthesisUtterance | null = null; // keeps Chrome from discarding it
@@ -125,7 +127,7 @@ export class Speaker {
 
   private play() {
     if (this.current) return;
-    if (!("speechSynthesis" in window)) this.queue = [];
+    if (this.muted || !("speechSynthesis" in window)) this.queue = [];
 
     const text = this.queue.shift();
     if (text === undefined) {
@@ -167,6 +169,7 @@ export class Speaker {
         this.events.onStart();
       }
     };
+    utterance.onboundary = () => this.events.onWord?.();
     utterance.onend = finish;
     utterance.onerror = finish;
 
