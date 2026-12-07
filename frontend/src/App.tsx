@@ -1,7 +1,12 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import "./App.css";
+import "./dashboard.css";
 import { Speaker } from "./voice/speaker";
+import { FOLLOW_UP_MS, parseWake } from "./voice/wake";
+import Hologram from "./components/Hologram";
+import { Gauge, Icon, Ring, Spark } from "./components/ui";
+import Wave from "./components/Wave";
+import { voice } from "./voice/energy";
 
 type Mode = "local" | "online" | "hybrid";
 
@@ -15,7 +20,68 @@ type AssistantState =
 type Message = {
   role: "user" | "assistant";
   content: string;
+  sources?: { url: string; title: string }[];
+  suggestions?: string;
 };
+
+type Fact = { id: number; content: string };
+
+type SystemStatus = {
+  gemini: { configured: boolean; model: string };
+  ollama: { available: boolean; model: string };
+};
+
+type Metrics = {
+  cpu: number | null;
+  ram: { used: number; total: number } | null;
+  disk: { used: number; total: number } | null;
+};
+
+type Activity = { id: number; text: string; time: string; tone: string };
+
+const VIEWS = [
+  ["home", "Home", "home"],
+  ["chat", "AI Chat", "chat"],
+  ["voice", "Voice Assistant", "mic"],
+  ["automation", "Automation", "bolt"],
+  ["monitor", "System Monitor", "monitor"],
+  ["memory", "Memory & History", "data"],
+  ["apps", "Applications", "apps"],
+  ["calendar", "Calendar & Reminders", "calendar"],
+  ["settings", "Settings", "gear"],
+] as const;
+
+type View = (typeof VIEWS)[number][0];
+
+type Reminder = { id: number; title: string; due: string };
+type Weather = { temperature: number; label: string; day: boolean };
+
+// Weather location
+const CITY = { name: "Colombo", latitude: 6.93, longitude: 79.85 };
+
+const AUTOMATIONS = [
+  "Volume up", "Volume down", "Mute", "Play music", "Pause music", "Next song", "Previous song",
+  "Open settings", "Open wifi settings", "Open bluetooth settings", "Open sound settings",
+  "Open display settings", "What time is it", "What is the date", "Lock my computer",
+];
+
+const APPLICATIONS = [
+  "Open VS Code", "Open notepad", "Open calculator", "Open paint", "Open file explorer",
+  "Open task manager", "Open snipping tool", "Open downloads", "Open documents", "Open pictures",
+  "Open YouTube", "Open Google", "Open GitHub", "Open Gmail", "Open ChatGPT", "Open WhatsApp",
+];
+
+const weatherLabel = (code: number) =>
+  code === 0 ? "Clear" : code <= 2 ? "Partly cloudy" : code === 3 ? "Cloudy" : code <= 48 ? "Fog"
+    : code <= 67 || (code >= 80 && code <= 82) ? "Rain" : code >= 95 ? "Thunderstorm" : "Showers";
+
+const dueText = (due: string) =>
+  new Date(due).toLocaleString([], { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+
+const gb = (bytes: number) => bytes / 1024 ** 3;
+const percentOf = (part?: { used: number; total: number } | null) =>
+  part ? Math.round((part.used / part.total) * 100) : null;
+
 
 type Conversation = {
   id: string;
@@ -88,7 +154,7 @@ function App() {
     {
       role: "assistant",
       content:
-        "Hello, Commander. I'm A.E.G.I.S. Your personal AI assistant is ready. How can I help you today?",
+        "Hello, ASHI. I'm A.E.G.I.S. Your personal AI assistant is ready. How can I help you today?",
     },
   ]);
 
@@ -104,7 +170,6 @@ function App() {
   const [listening, setListening] = useState(false);
   const [handsFree, setHandsFree] = useState(false);
 
-  const [voiceLevel, setVoiceLevel] = useState(0);
   const [interimTranscript, setInterimTranscript] = useState("");
 
   const [provider, setProvider] = useState("ollama");
@@ -141,6 +206,185 @@ function App() {
   // Microphone callbacks outlive a render, so they call the newest functions.
   const sendMessageRef = useRef<(text: string) => void>(() => {});
   const startListeningRef = useRef<() => void>(() => {});
+
+  // Wake word, web search, memory and live status.
+  const [wakeMode, setWakeMode] = useState(false);
+  const [webSearch, setWebSearch] = useState(true);
+  const [facts, setFacts] = useState<Fact[]>([]);
+  const [newFact, setNewFact] = useState("");
+  const [status, setStatus] = useState<SystemStatus | null>(null);
+  const backendUp = status !== null;
+  const wakeRef = useRef(false);
+  const awakeUntilRef = useRef(0);
+
+  const updateFacts = useCallback(async (path = "", options?: RequestInit) => {
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/memory${path}`, options);
+      const data = await response.json();
+      if (!response.ok) {
+        window.alert(data.detail ?? "Memory could not be updated.");
+        return;
+      }
+      setFacts(Array.isArray(data.facts) ? data.facts : []);
+    } catch (error) {
+      console.warn("Memory unavailable:", error);
+    }
+  }, []);
+
+  useEffect(() => {
+    const check = async () => {
+      try {
+        const response = await fetch(`${API_BASE_URL}/api/system/status`);
+        const data = await response.json();
+        setStatus(data.ollama && data.gemini ? data : null);
+      } catch {
+        setStatus(null);
+      }
+    };
+    void check();
+    void updateFacts();
+    const timer = window.setInterval(() => void check(), 30000);
+    return () => window.clearInterval(timer);
+  }, [updateFacts]);
+
+  // Dashboard views, live readings and activity log.
+  const [view, setView] = useState<View>("home");
+  const [muted, setMuted] = useState(false);
+  const [online, setOnline] = useState(() => navigator.onLine);
+  const [battery, setBattery] = useState<{ level: number; charging: boolean } | null>(null);
+  const [weather, setWeather] = useState<Weather | null>(null);
+  const [reminders, setReminders] = useState<Reminder[]>([]);
+  const [newTitle, setNewTitle] = useState("");
+  const [newDue, setNewDue] = useState("");
+  const [responseSpeed, setResponseSpeed] = useState<number | null>(null);
+  const [notice, setNotice] = useState("");
+  const announcedRef = useRef(new Set<number>());
+  const commandRef = useRef<HTMLInputElement>(null);
+  const [metrics, setMetrics] = useState<Metrics | null>(null);
+  const [history, setHistory] = useState({ cpu: [] as number[], ram: [] as number[], disk: [] as number[] });
+  const [activity, setActivity] = useState<Activity[]>([]);
+
+  const addActivity = useCallback((text: string, tone = "blue") => {
+    const time = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    setActivity((previous) => [{ id: Date.now() + Math.random(), text, time, tone }, ...previous].slice(0, 30));
+  }, []);
+
+  useEffect(() => {
+    const read = async () => {
+      try {
+        const response = await fetch(`${API_BASE_URL}/api/system/metrics`);
+        if (!response.ok) throw new Error("unavailable");
+        const data: Metrics = await response.json();
+        setMetrics(data);
+        setHistory((h) => ({
+          cpu: [...h.cpu, data.cpu ?? 0].slice(-30),
+          ram: [...h.ram, percentOf(data.ram) ?? 0].slice(-30),
+          disk: [...h.disk, percentOf(data.disk) ?? 0].slice(-30),
+        }));
+      } catch {
+        setMetrics(null);
+      }
+    };
+    void read();
+    const timer = window.setInterval(() => void read(), 3000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  const localUp = status?.ollama.available ?? false;
+  useEffect(() => {
+    addActivity(backendUp ? "Backend connected" : "Waiting for backend", backendUp ? "green" : "purple");
+  }, [backendUp, addActivity]);
+  useEffect(() => {
+    if (localUp) addActivity("Local model available", "blue");
+  }, [localUp, addActivity]);
+
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({ block: "nearest" });
+  }, [view]);
+
+  const updateReminders = useCallback(async (path = "", options?: RequestInit) => {
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/events${path}`, options);
+      const data = await response.json();
+      if (Array.isArray(data.events)) setReminders(data.events);
+      else if (!response.ok) window.alert("The reminder could not be saved.");
+    } catch (error) {
+      console.warn("Reminders unavailable:", error);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (backendUp) void updateReminders();
+  }, [backendUp, updateReminders]);
+
+  // Announce reminders when they become due (while this page is open).
+  useEffect(() => {
+    const check = () => {
+      for (const item of reminders) {
+        const late = Date.now() - new Date(item.due).getTime();
+        if (late < 0 || late > 3600000 || announcedRef.current.has(item.id)) continue;
+        // Wait while busy. In hands-free or wake word mode, pause the microphone first.
+        if (window.speechSynthesis?.speaking || loadingRef.current) return;
+        if (recognitionRef.current && !handsFreeRef.current) return;
+        announcedRef.current.add(item.id);
+        setNotice(`Reminder: ${item.title}`);
+        addActivity(`Reminder: ${item.title}`, "purple");
+        const active = recognitionRef.current;
+        recognitionRef.current = null;
+        active?.stop();
+        if (silenceTimerRef.current !== null) window.clearTimeout(silenceTimerRef.current);
+        setListening(false);
+        const speaker = getSpeaker();
+        speaker.stop();
+        speaker.push(`Reminder. ${item.title}.`);
+        speaker.end(); // hands-free listening resumes when this finishes
+        return;
+      }
+    };
+    const timer = window.setInterval(check, 5000);
+    return () => window.clearInterval(timer);
+  }, [reminders, addActivity]);
+
+  useEffect(() => {
+    const update = () => setOnline(navigator.onLine);
+    window.addEventListener("online", update);
+    window.addEventListener("offline", update);
+    type Battery = EventTarget & { level: number; charging: boolean };
+    const source = navigator as Navigator & { getBattery?: () => Promise<Battery> };
+    void source.getBattery?.().then((b) => {
+      const read = () => setBattery({ level: Math.round(b.level * 100), charging: b.charging });
+      b.addEventListener("levelchange", read);
+      b.addEventListener("chargingchange", read);
+      read();
+    });
+    return () => {
+      window.removeEventListener("online", update);
+      window.removeEventListener("offline", update);
+    };
+  }, []);
+
+  useEffect(() => {
+    const read = async () => {
+      try {
+        const response = await fetch(`https://api.open-meteo.com/v1/forecast?latitude=${CITY.latitude}&longitude=${CITY.longitude}&current=temperature_2m,weather_code,is_day`);
+        const { current } = await response.json();
+        setWeather({ temperature: Math.round(current.temperature_2m), label: weatherLabel(current.weather_code), day: current.is_day === 1 });
+      } catch {
+        setWeather(null);
+      }
+    };
+    void read();
+    const timer = window.setInterval(() => void read(), 15 * 60000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  const toggleMute = () => {
+    const next = !muted;
+    setMuted(next);
+    const speaker = getSpeaker();
+    if (next) cancelResponse();
+    speaker.muted = next;
+  };
 
   // ------------------------------------------
   // CLOCK
@@ -207,6 +451,11 @@ function App() {
     assistantSpeakingRef.current = false;
     revealRef.current();
     revealRef.current = () => {};
+    // Drop the empty bubble if the answer was stopped before any text arrived.
+    setMessages((previous) => {
+      const last = previous[previous.length - 1];
+      return last?.role === "assistant" && !last.content ? previous.slice(0, -1) : previous;
+    });
     loadingRef.current = false;
     setLoading(false);
     setAssistantState("STANDBY");
@@ -289,7 +538,7 @@ function App() {
       {
         role: "assistant",
         content:
-          "A new conversation is ready, Commander. What would you like to talk about?",
+          "A new conversation is ready, ASHI. What would you like to talk about?",
       },
     ]);
 
@@ -424,7 +673,7 @@ function App() {
     }
 
     audioContextRef.current = null;
-    setVoiceLevel(0);
+    voice.mic = 0;
   };
 
   const startAudioMeter = async () => {
@@ -476,7 +725,7 @@ function App() {
         }
 
         const rms = Math.sqrt(sum / data.length);
-        setVoiceLevel(Math.min(100, Math.round(rms * 180)));
+        voice.mic = Math.min(1, rms * 5);
 
         // While A.E.G.I.S. is speaking, listen for sustained user speech.
         // Browser echo cancellation helps reduce false triggers from the speakers.
@@ -541,11 +790,15 @@ function App() {
         setAssistantState("SPEAKING");
         if (handsFreeRef.current) void startAudioMeter();
       },
+      onWord: () => {
+        voice.wordAt = performance.now();
+      },
       onIdle: () => {
         revealRef.current();
         assistantSpeakingRef.current = false;
         stopAudioMeter();
         setAssistantState("STANDBY");
+        if (wakeRef.current) awakeUntilRef.current = Date.now() + FOLLOW_UP_MS;
         if (handsFreeRef.current) scheduleHandsFreeRestart(300);
       },
     });
@@ -560,6 +813,15 @@ function App() {
     const text = (voiceMessage ?? message).trim();
     if (!text || loadingRef.current) return;
 
+    // A typed or button request must not let the open microphone hear the reply.
+    if (recognitionRef.current) {
+      const active = recognitionRef.current;
+      recognitionRef.current = null;
+      active.stop();
+      if (silenceTimerRef.current !== null) window.clearTimeout(silenceTimerRef.current);
+      setListening(false);
+      stopAudioMeter();
+    }
     cancelResponse();
     clearRestartTimer();
     const requestId = requestIdRef.current;
@@ -567,10 +829,13 @@ function App() {
     const controller = new AbortController();
     abortRef.current = controller;
     const speaker = getSpeaker();
+    const askedAt = performance.now();
+    setNotice("");
 
     loadingRef.current = true;
     setLoading(true);
     setAssistantState("THINKING");
+    addActivity(`Request: ${text.slice(0, 40)}`, "purple");
     setInterimTranscript("");
     setMessages((previous) => [
       ...previous,
@@ -608,7 +873,7 @@ function App() {
         signal: controller.signal,
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ message: text, mode, conversation_id: conversationId }),
+        body: JSON.stringify({ message: text, mode, web: webSearch, conversation_id: conversationId }),
       });
 
       // Start a fresh conversation if the previously saved ID no longer exists.
@@ -621,7 +886,7 @@ function App() {
           signal: controller.signal,
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ message: text, mode, conversation_id: null }),
+          body: JSON.stringify({ message: text, mode, web: webSearch, conversation_id: null }),
         });
       }
 
@@ -645,10 +910,21 @@ function App() {
         } else if (payload.type === "meta") {
           setProvider(payload.provider ?? "unknown");
         } else if (payload.type === "token" && typeof payload.text === "string") {
-          if (!streamedReply) revealTimer = window.setTimeout(reveal, TEXT_WAIT_MS);
+          if (!streamedReply) {
+            setResponseSpeed((performance.now() - askedAt) / 1000);
+            revealTimer = window.setTimeout(reveal, speaker.muted ? 0 : TEXT_WAIT_MS);
+          }
           streamedReply += payload.text;
           if (textVisible) updateAssistantMessage(streamedReply);
           speaker.push(payload.text);
+        } else if (payload.type === "sources") {
+          setMessages((previous) =>
+            previous.map((item, index) =>
+              index === previous.length - 1
+                ? { ...item, sources: payload.sources, suggestions: payload.suggestions }
+                : item
+            )
+          );
         } else if (payload.type === "error") {
           streamError = payload.message || "The AI stream encountered an error.";
         }
@@ -679,11 +955,14 @@ function App() {
       }
 
       void loadConversations();
+      void updateFacts();
+      void updateReminders();
       speaker.end();
     } catch (error) {
       if (isStale()) return; // stopped on purpose
       reveal();
       console.error("A.E.G.I.S. streaming connection error:", error);
+      addActivity("Connection problem", "purple");
       const messageText = error instanceof Error ? error.message : "Unknown streaming error.";
       updateAssistantMessage(
         streamedReply
@@ -741,7 +1020,20 @@ function App() {
       recognition.stop();
       setListening(false);
       stopAudioMeter();
-      sendMessageRef.current(heard);
+
+      if (!wakeRef.current) {
+        sendMessageRef.current(heard);
+        return;
+      }
+      const result = parseWake(heard, Date.now() < awakeUntilRef.current);
+      if (result.kind === "send") {
+        awakeUntilRef.current = 0;
+        sendMessageRef.current(result.text);
+        return;
+      }
+      if (result.kind === "awake") awakeUntilRef.current = Date.now() + FOLLOW_UP_MS;
+      setInterimTranscript(result.kind === "awake" ? "Yes, ASHI?" : "");
+      scheduleHandsFreeRestart(200);
     };
 
     recognitionRef.current = recognition;
@@ -795,6 +1087,8 @@ function App() {
         manualStopRef.current = true;
         handsFreeRef.current = false;
         setHandsFree(false);
+        wakeRef.current = false;
+        setWakeMode(false);
       }
     };
 
@@ -847,6 +1141,8 @@ function App() {
     handsFreeRef.current = false;
     assistantSpeakingRef.current = false;
     setHandsFree(false);
+    wakeRef.current = false;
+    setWakeMode(false);
 
     cancelResponse();
     if (silenceTimerRef.current !== null) window.clearTimeout(silenceTimerRef.current);
@@ -879,6 +1175,8 @@ function App() {
         void startListening();
       }
     } else {
+      wakeRef.current = false;
+      setWakeMode(false);
       manualStopRef.current = true;
       assistantSpeakingRef.current = false;
       cancelResponse();
@@ -916,18 +1214,20 @@ function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, [cancelResponse]);
 
+  const toggleWakeWord = () => {
+    const next = !wakeRef.current;
+    wakeRef.current = next;
+    setWakeMode(next);
+    awakeUntilRef.current = 0;
+    // The wake word needs continuous listening.
+    if (next !== handsFreeRef.current) toggleHandsFree();
+    wakeRef.current = next;
+    setWakeMode(next);
+  };
+
   // ------------------------------------------
   // GREETING
   // ------------------------------------------
-
-  const getGreeting = () => {
-    const hour = clock.getHours();
-
-    if (hour < 12) return "Good morning";
-    if (hour < 17) return "Good afternoon";
-
-    return "Good evening";
-  };
 
   const statusText: Record<AssistantState, string> = {
     STANDBY: "Ready when you are",
@@ -940,464 +1240,431 @@ function App() {
   const currentConversation =
     conversations.find((item) => item.id === conversationId);
 
-  const voiceBars = Array.from({ length: 40 }, (_, index) => {
-    const variation =
-      0.45 + (Math.sin(index * 0.72) + 1) * 0.25;
-
-    const height =
-      assistantState === "LISTENING"
-        ? 5 + voiceLevel * variation * 0.65
-        : assistantState === "SPEAKING"
-          ? 14
-          : 4;
-
-    return {
-      id: index,
-      height: Math.min(68, height),
-    };
-  });
-
   // ==========================================
-  // FRIENDLY DASHBOARD
+  // HOLOGRAPHIC CONTROL CENTRE
   // ==========================================
+
+  const stateName = assistantState.toLowerCase();
+  const stateText: Record<AssistantState, string> = {
+    STANDBY: "Ready",
+    LISTENING: "Listening...",
+    THINKING: "Thinking...",
+    SPEAKING: "Speaking...",
+    ERROR: "Something went wrong",
+  };
+  const hour = clock.getHours();
+  const greeting = hour < 12 ? "Good Morning" : hour < 17 ? "Good Afternoon" : "Good Evening";
+  const cpu = metrics?.cpu ?? null;
+  const ramPercent = percentOf(metrics?.ram);
+  const diskPercent = percentOf(metrics?.disk);
+  const localUp_ = status?.ollama.available ?? false;
+  const lastReply = [...messages].reverse().find((item) => item.role === "assistant" && item.content);
+  const caption = interimTranscript
+    ? `You: ${interimTranscript}`
+    : notice || (assistantState === "ERROR" ? statusText.ERROR : lastReply?.content);
+
+  const ask = (text: string) => {
+    setView("chat");
+    void sendMessage(text);
+  };
+
+  const nextMode = () => setMode((m) => (m === "local" ? "hybrid" : m === "hybrid" ? "online" : "local"));
+
+  const header = (
+    <header className="greet">
+      <div className="when">
+        <span>{clock.toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric", year: "numeric" })}</span>
+        <strong>{clock.toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit" })}</strong>
+      </div>
+      <div>
+        <h1>{greeting}, ASHI.</h1>
+        <p>How can I assist you today?</p>
+      </div>
+    </header>
+  );
+
+  const tray = (
+    <div className="tray">
+      <span className={online ? "" : "dim"} title={online ? "Network connected" : "No network"}><Icon name="wifi" /></span>
+      <button type="button" onClick={toggleMute} title={muted ? "Voice is off" : "Voice is on"} aria-label={muted ? "Turn voice on" : "Turn voice off"}>
+        <Icon name={muted ? "muted" : "sound"} />
+      </button>
+      <span title={battery ? `Battery ${battery.level}%${battery.charging ? ", charging" : ""}` : "Battery not reported"} className={battery ? "" : "dim"}><Icon name="battery" /></span>
+      <button type="button" className="avatar" onClick={() => setView("settings")} aria-label="Settings"><Icon name="user" /></button>
+    </div>
+  );
+
+  const command = (
+    <form
+      className="command"
+      onSubmit={(event) => {
+        event.preventDefault();
+        void sendMessage();
+      }}
+    >
+      <button type="button" onClick={() => (listening ? stopListening() : startListening())} aria-label={listening ? "Stop listening" : "Talk"}>
+        <Icon name={listening ? "stop" : "mic"} />
+      </button>
+      <input ref={commandRef} value={message} onChange={(event) => setMessage(event.target.value)} placeholder="Speak or type a command..." aria-label="Message" />
+      <button type="submit" aria-label="Send" disabled={loading || !message.trim()}><Icon name="send" /></button>
+    </form>
+  );
+
+  const micBlock = (
+    <div className="mic-row">
+      <Wave state={stateName} />
+      <button
+        type="button"
+        className={`mic ${listening ? "recording" : ""}`}
+        aria-label={listening ? "Stop listening" : "Talk to A.E.G.I.S."}
+        onClick={() => (listening ? stopListening() : startListening())}
+      >
+        <Icon name={listening ? "stop" : "mic"} />
+      </button>
+      <Wave state={stateName} flip />
+    </div>
+  );
+
+  const systemCard = (
+    <div className="panel card">
+      <div className="card-head">
+        <h3><Icon name="pulse" /> System Status</h3>
+        <span className={`live ${metrics ? "" : "off"}`}>{metrics ? "Live" : "Offline"}</span>
+      </div>
+      <div className="rings">
+        <Ring label="CPU" percent={cpu} />
+        <Ring label="RAM" percent={ramPercent} />
+        <Ring label="Storage" percent={diskPercent} />
+        <Ring label="Battery" percent={battery?.level ?? null} />
+      </div>
+      <Spark values={history.cpu} />
+    </div>
+  );
+
+  const eventList = (limit: number, removable = false) => (
+    <ul className="events">
+      {reminders.length === 0 && <li className="none">No upcoming events.</li>}
+      {reminders.slice(0, limit).map((item) => (
+        <li key={item.id}>
+          <div>
+            <span>{item.title}</span>
+            <small>{dueText(item.due)}</small>
+          </div>
+          {removable && (
+            <button type="button" aria-label={`Delete ${item.title}`} onClick={() => void updateReminders(`/${item.id}`, { method: "DELETE" })}>×</button>
+          )}
+        </li>
+      ))}
+    </ul>
+  );
+
+  const eventsCard = (
+    <div className="panel purple card">
+      <div className="card-head">
+        <h3><Icon name="calendar" /> Upcoming Events</h3>
+        <button type="button" className="link" onClick={() => setView("calendar")}>View Calendar →</button>
+      </div>
+      {eventList(2)}
+    </div>
+  );
+
+  const activityList = (limit: number) => (
+    <ul className="activity">
+      {activity.slice(0, limit).map((item) => (
+        <li key={item.id} className={item.tone}>
+          <span>{item.text}</span>
+          <time>{item.time}</time>
+        </li>
+      ))}
+    </ul>
+  );
+
+  const activityCard = (
+    <div className="panel purple card">
+      <div className="card-head">
+        <h3><Icon name="notes" /> Recent Activity</h3>
+        <button type="button" className="link" onClick={() => setView("monitor")}>View All →</button>
+      </div>
+      {activityList(4)}
+    </div>
+  );
+
+  const intelligenceCard = (
+    <div className="panel card intelligence">
+      <div className="card-head">
+        <h3><Icon name="brain" /> AI Intelligence</h3>
+        <button type="button" className="pill" onClick={nextMode}>Switch Model →</button>
+      </div>
+      <strong>{mode !== "local" && status?.gemini.configured ? status.gemini.model : status?.ollama.model ?? "Not connected"}</strong>
+      <span className={`live ${backendUp ? "" : "off"}`}>{backendUp ? `Active · ${mode} mode` : "Backend offline"}</span>
+      <p><Icon name="bolt" /> Response Speed <b>{responseSpeed === null ? "—" : `~ ${responseSpeed.toFixed(1)}s`}</b></p>
+      <div className="brain-art" aria-hidden="true"><Icon name="brain" /></div>
+    </div>
+  );
+
+  const toggles = (
+    <div className="button-row">
+      <button type="button" className={handsFree ? "on" : ""} onClick={toggleHandsFree}>Hands-free {handsFree ? "on" : "off"}</button>
+      <button type="button" className={wakeMode ? "on" : ""} onClick={toggleWakeWord}>Wake word {wakeMode ? "on" : "off"}</button>
+      <button type="button" className={webSearch ? "on" : ""} onClick={() => setWebSearch((v) => !v)}>Web search {webSearch ? "auto" : "off"}</button>
+      <button type="button" className={muted ? "" : "on"} onClick={toggleMute}>Voice {muted ? "off" : "on"}</button>
+    </div>
+  );
+
+  const modePicker = (
+    <label className="mode-picker">
+      AI mode
+      <select value={mode} onChange={(event) => setMode(event.target.value as Mode)}>
+        <option value="local">Local</option>
+        <option value="hybrid">Hybrid</option>
+        <option value="online">Online</option>
+      </select>
+    </label>
+  );
+
+  const conversationList = (
+    <div className="panel side-list">
+      <h3>Conversations</h3>
+      <button type="button" className="wide" onClick={startNewConversation}>＋ New conversation</button>
+      {historyLoading && <p className="muted">Loading...</p>}
+      {historyError && <p className="muted">{historyError}</p>}
+      {conversations.map((c) => (
+        <div key={c.id} className={`conversation ${conversationId === c.id ? "selected" : ""}`}>
+          <button type="button" onClick={() => { void openConversation(c.id); setView("chat"); }}>
+            <span>{c.title}</span>
+            <small>{formatDate(c.updated_at)} · {c.message_count} messages</small>
+          </button>
+          <button type="button" aria-label={`Delete ${c.title}`} onClick={() => void deleteConversation(c.id)}>×</button>
+        </div>
+      ))}
+    </div>
+  );
+
+  const buttons = (list: string[]) => (
+    <div className="button-row">
+      {list.map((item) => <button key={item} type="button" onClick={() => ask(item)}>{item}</button>)}
+    </div>
+  );
+
+  const quickTools: [string, string, () => void][] = [
+    ["code", "Open VS Code", () => ask("Open VS Code")],
+    ["globe", "Web Search", () => { setWebSearch(true); setMessage("Search the web for "); commandRef.current?.focus(); }],
+    ["calc", "Calculator", () => ask("Open calculator")],
+    ["notes", "Notes", () => setView("memory")],
+    ["pencil", "Notepad", () => ask("Open notepad")],
+    ["apps", "More Apps", () => setView("apps")],
+  ];
 
   return (
-    <main className="app-shell friendly-dashboard">
-      <div className="background-grid" />
-      <div className="ambient-glow glow-one" />
-      <div className="ambient-glow glow-two" />
-
-      {/* SIMPLE HEADER */}
-
-      <header className="topbar">
-        <div className="brand">
-          <div className="brand-symbol">
-            <span>A</span>
-          </div>
-
-          <div className="brand-details">
-            <h1>A.E.G.I.S.</h1>
-            <span>YOUR PERSONAL AI ASSISTANT</span>
-          </div>
-        </div>
-
-        <div className="topbar-right">
-          <div className={`system-pill ${assistantState.toLowerCase()}`}>
-            <span className="status-light" />
-            {statusText[assistantState]}
-          </div>
-
-          <div className="system-clock">
-            {clock.toLocaleTimeString([], {
-              hour: "2-digit",
-              minute: "2-digit",
-            })}
-          </div>
-        </div>
-      </header>
-
-      <div className="dashboard-layout friendly-layout">
-
-        {/* LEFT: RECENT CONVERSATIONS */}
-
-        <aside className="sidebar friendly-sidebar">
-          <div className="memory-welcome">
-            <span className="sidebar-heading">YOUR WORKSPACE</span>
-
-            <button
-              type="button"
-              className="new-chat-button"
-              onClick={startNewConversation}
-            >
-              <span>＋</span>
-              New conversation
+    <main className={`hud state-${stateName} ${view === "home" ? "is-home" : "is-page"}`}>
+      <nav className="side panel">
+        <button type="button" className="brand" onClick={() => setView("home")}>
+          <img src="/logo.svg" alt="" />
+          <strong>A.E.G.I.S.</strong>
+          <small>INTELLIGENT ASSISTANT</small>
+        </button>
+        <div className="nav-list">
+          {VIEWS.map(([id, label, icon]) => (
+            <button key={id} type="button" className={view === id ? "active" : ""} onClick={() => setView(id)}>
+              <Icon name={icon} />
+              <span>{label}</span>
             </button>
+          ))}
+        </div>
+        <div className="panel local">
+          <Icon name="brain" />
+          <div>
+            <strong>Local AI</strong>
+            <span>{status?.ollama.model ?? "Qwen"}</span>
+            <span className={`live ${localUp_ ? "" : "off"}`}>{localUp_ ? "Connected" : "Offline"}</span>
           </div>
+        </div>
+        <small className="motto">THINK • ASSIST • EMPOWER</small>
+      </nav>
 
-          <div className="memory-section">
-            <div className="memory-section-header">
-              <span>RECENT CONVERSATIONS</span>
+      {header}
+      {tray}
 
-              <button
-                type="button"
-                title="Refresh conversations"
-                onClick={() => void loadConversations()}
-                aria-label="Refresh conversations"
-              >
-                ↻
-              </button>
-            </div>
-
-            <div className="memory-list">
-              {historyLoading && (
-                <p className="memory-empty">Loading conversations...</p>
-              )}
-
-              {!historyLoading && conversations.length === 0 && (
-                <p className="memory-empty">
-                  Your conversations will appear here.
-                </p>
-              )}
-
-              {conversations.map((conversation) => (
-                <div
-                  key={conversation.id}
-                  className={`memory-item ${
-                    conversationId === conversation.id
-                      ? "selected"
-                      : ""
-                  }`}
-                >
-                  <button
-                    type="button"
-                    className="memory-open"
-                    onClick={() =>
-                      void openConversation(conversation.id)
-                    }
-                    title={conversation.title}
-                  >
-                    <span className="memory-title">
-                      {conversation.title}
-                    </span>
-
-                    <small>
-                      {formatDate(conversation.updated_at)}
-                      {" · "}
-                      {conversation.message_count} messages
-                    </small>
-                  </button>
-
-                  <button
-                    type="button"
-                    className="memory-delete"
-                    onClick={() =>
-                      void deleteConversation(conversation.id)
-                    }
-                    title="Delete conversation"
-                    aria-label={`Delete ${conversation.title}`}
-                  >
-                    ×
-                  </button>
-                </div>
-              ))}
-            </div>
-
-            {historyError && (
-              <p className="memory-error">{historyError}</p>
-            )}
-          </div>
-
-          <div className="sidebar-bottom friendly-sidebar-bottom">
-            <div className="connection-indicator">
-              <span className="status-light" />
-              LOCAL AI AVAILABLE
-            </div>
-
-            <div className="sidebar-version">
-              A.E.G.I.S. VERSION 1.0.0
-            </div>
-          </div>
-        </aside>
-
-        {/* CENTER: ASSISTANT WORKSPACE */}
-
-        <section className="main-content friendly-main">
-
-          {/* WELCOME */}
-
-          <div className="welcome-section friendly-welcome">
-            <div>
-              <span className="eyebrow">
-                <span className="eyebrow-line" />
-                YOUR PERSONAL ASSISTANT
-              </span>
-
-              <h2>
-                {getGreeting()}, <span>Commander.</span>
-              </h2>
-
-              <p>
-                What can I help you with today?
-              </p>
-            </div>
-          </div>
-
-          {/* USEFUL STATUS CARDS */}
-
-          <div className="workspace-summary">
-            <div className="summary-card">
-              <div className="summary-icon">
-                <span>✧</span>
-              </div>
-              <div>
-                <span>AI ASSISTANT</span>
-                <strong>Qwen 2.5 · 3B</strong>
-                <small>Local intelligence</small>
-              </div>
-            </div>
-
-            <div className="summary-card">
-              <div className="summary-icon">
-                <span>◖</span>
-              </div>
-              <div>
-                <span>VOICE INTERACTION</span>
-                <strong>
-                  {listening ? "Listening" :
-                    assistantState === "SPEAKING" ? "Speaking" : "Ready"}
-                </strong>
-                <small>Speech input and output</small>
-              </div>
-            </div>
-
-            <div className="summary-card">
-              <div className="summary-icon">
-                <span>▤</span>
-              </div>
-              <div>
-                <span>CONVERSATION MEMORY</span>
-                <strong>
-                  {conversations.length} saved chats
-                </strong>
-                <small>Stored on this laptop</small>
-              </div>
-            </div>
-          </div>
-
-          {/* LIVE NEURAL CORE — ORIGINAL VISUAL FOCUS */}
-
-          <section
-            className={`command-center state-${assistantState.toLowerCase()}`}
-          >
-            <div className="command-label">
-              <span>YOUR A.E.G.I.S. ASSISTANT</span>
-
-              <span className="core-id">
-                {provider === "ollama" ? "LOCAL AI CONNECTED" : provider.toUpperCase()}
-              </span>
-            </div>
-
-            <div className="core-visual">
-              <div
-                className={`core-orb state-${assistantState.toLowerCase()}`}
-              >
-                <div className="orb-outer-ring" />
-                <div className="orb-mid-ring" />
-                <div className="orb-inner-ring" />
-                <div className="orb-particles" />
-
-                <div className="orb-center">
-                  <span>A</span>
-                </div>
-
-                <div className="orb-crosshair crosshair-one" />
-                <div className="orb-crosshair crosshair-two" />
-              </div>
-            </div>
-
-            <div className="core-state">
-              <div className="core-state-title">
-                <span className="live-dot" />
-                {statusText[assistantState].toUpperCase()}
-              </div>
-
-              <p>
-                {assistantState === "LISTENING"
-                  ? "Go ahead, I'm listening to you."
-                  : assistantState === "THINKING"
-                    ? "Let me think about that..."
-                    : assistantState === "SPEAKING"
-                      ? "Here's what I have for you."
-                      : assistantState === "ERROR"
-                        ? "Please check your backend connection."
-                        : "I'm here whenever you need me."}
-              </p>
-            </div>
-
-            {/* LIVE VOICE WAVEFORM */}
-
-            <div
-              className={`voice-visualizer ${assistantState.toLowerCase()}`}
-            >
-              <div className="wave-label">
-                <span>LIVE VOICE ACTIVITY</span>
-
-                <span>
-                  {assistantState === "LISTENING"
-                    ? `YOUR VOICE · ${voiceLevel}%`
-                    : assistantState === "SPEAKING"
-                      ? "A.E.G.I.S. VOICE"
-                      : "VOICE READY"}
-                </span>
-              </div>
-
-              <div
-                className={`wave-bars ${assistantState.toLowerCase()}`}
-                aria-label="Live voice activity"
-              >
-                {voiceBars.map((bar) => (
-                  <span
-                    key={bar.id}
-                    className="wave-bar"
-                    style={{
-                      height: `${bar.height}px`,
-                      animationDelay: `${bar.id * 0.025}s`,
-                    }}
-                  />
+      {view === "home" ? (
+        <>
+          <section className="left">
+            <blockquote className="panel quote">
+              <p>“I’m here.<br />Always.”</p>
+              <cite>— A.E.G.I.S.</cite>
+            </blockquote>
+            <div className="panel card">
+              <h3><Icon name="apps" /> Quick Tools</h3>
+              <div className="tools">
+                {quickTools.map(([icon, label, run]) => (
+                  <button key={label} type="button" onClick={run}><Icon name={icon} /><span>{label}</span></button>
                 ))}
               </div>
-
-              <div className="transcript-preview">
-                {interimTranscript
-                  ? `YOU: ${interimTranscript}`
-                  : assistantState === "LISTENING"
-                    ? "Speak now..."
-                    : assistantState === "SPEAKING"
-                      ? "A.E.G.I.S. is responding..."
-                      : "Your voice assistant is ready."}
-              </div>
             </div>
-
-            {/* SIMPLE VOICE CONTROLS */}
-
-            <div className="voice-controls">
-              <button
-                className={`primary-voice-button ${
-                  listening ? "recording" : ""
-                }`}
-                onClick={() =>
-                  listening
-                    ? stopListening()
-                    : startListening()
-                }
-              >
-                <span className="mic-symbol">
-                  {listening ? "■" : "🎙"}
-                </span>
-
-                {listening ? "STOP LISTENING" : "TALK TO A.E.G.I.S."}
-              </button>
-
-              <button
-                className={`handsfree-button ${
-                  handsFree ? "enabled" : ""
-                }`}
-                onClick={toggleHandsFree}
-              >
-                <span className="handsfree-indicator" />
-                HANDS-FREE {handsFree ? "ON" : "OFF"}
-              </button>
-            </div>
-          </section>
-
-          {/* CHAT */}
-
-          <section className="chat-panel friendly-chat">
-            <div className="chat-header">
+            <div className="panel weather">
+              <Icon name={weather?.day === false ? "moon" : "sun"} />
               <div>
-                <span className="eyebrow">LET'S TALK</span>
-
-                <h3>
-                  {currentConversation?.title || "Your conversation"}
-                </h3>
+                <strong>{weather ? `${weather.temperature}°C` : "—"}</strong>
+                <span>{weather?.label ?? "Weather unavailable"}</span>
+                <small>{CITY.name} · <a href="https://open-meteo.com/" target="_blank" rel="noreferrer">Open-Meteo</a></small>
               </div>
-
-              <div className="mode-control">
-                <span>AI MODE</span>
-
-                <select
-                  value={mode}
-                  onChange={(event) =>
-                    setMode(event.target.value as Mode)
-                  }
-                  aria-label="AI mode"
-                >
-                  <option value="local">LOCAL AI</option>
-                  <option value="hybrid">HYBRID</option>
-                  <option value="online">ONLINE</option>
-                </select>
-              </div>
-            </div>
-
-            <div className="messages">
-              {messages.map((item, index) => (
-                <div
-                  key={index}
-                  className={`message-row ${item.role}`}
-                >
-                  <div className="message-avatar">
-                    {item.role === "assistant" ? "A" : "U"}
-                  </div>
-
-                  <div className="message-content">
-                    <span className="message-label">
-                      {item.role === "assistant" ? "A.E.G.I.S." : "YOU"}
-                    </span>
-
-                    <p>{item.content}</p>
-                  </div>
-                </div>
-              ))}
-
-              {loading && (
-                <div className="message-row assistant">
-                  <div className="message-avatar">A</div>
-
-                  <div className="message-content">
-                    <span className="message-label">A.E.G.I.S.</span>
-                    <p className="thinking-text">
-                      Thinking <span>•••</span>
-                    </p>
-                  </div>
-                </div>
-              )}
-
-              <div ref={messagesEndRef} />
-            </div>
-
-            <form
-              className="input-area"
-              onSubmit={(event) => {
-                event.preventDefault();
-                void sendMessage();
-              }}
-            >
-              <span className="input-prompt">›</span>
-
-              <input
-                value={message}
-                onChange={(event) => setMessage(event.target.value)}
-                placeholder="Ask A.E.G.I.S. anything..."
-                aria-label="Message"
-              />
-
-              <button
-                type="submit"
-                className="send-button"
-                disabled={loading || !message.trim()}
-              >
-                {loading ? "..." : "SEND ↗"}
-              </button>
-            </form>
-
-            <div className="friendly-chat-footer">
-              <span>
-                {conversationId
-                  ? "CONVERSATION SAVED"
-                  : "NEW CONVERSATION"}
-              </span>
-
-              <span>
-                {provider.toUpperCase()} AI
-              </span>
             </div>
           </section>
 
-          <footer className="main-footer">
-            A.E.G.I.S. · YOUR PERSONAL INTELLIGENT ASSISTANT
-          </footer>
+          <section className="centre">
+            <Hologram state={stateName} />
+            <div className="caption" aria-live="polite">{caption}</div>
+            {micBlock}
+            <div className="state-text">{stateText[assistantState]}</div>
+            {command}
+          </section>
+
+          <section className="right">
+            {systemCard}
+            {eventsCard}
+            {activityCard}
+            {intelligenceCard}
+          </section>
+        </>
+      ) : (
+        <section className="workspace">
+          <div className="workspace-body">
+            {view === "chat" && (
+              <div className="split">
+                {conversationList}
+                <div className="panel page">
+                  <div className="card-head">
+                    <h3>{currentConversation?.title || "Your conversation"}</h3>
+                    {modePicker}
+                  </div>
+                  <div className="messages">
+                    {messages.map((item, index) => (
+                      <div key={index} className={`bubble ${item.role}`}>
+                        <small>{item.role === "assistant" ? "A.E.G.I.S." : "YOU"}</small>
+                        <p>{item.content || "Thinking..."}</p>
+                        {item.sources && item.sources.length > 0 && (
+                          <div className="sources">
+                            {item.sources.map((source) => (
+                              <a key={source.url} href={source.url} target="_blank" rel="noreferrer">{source.title}</a>
+                            ))}
+                          </div>
+                        )}
+                        {item.suggestions && (
+                          <iframe className="suggestions" title="Google Search suggestions" sandbox="allow-popups allow-popups-to-escape-sandbox" srcDoc={`<base target="_blank">${item.suggestions}`} />
+                        )}
+                      </div>
+                    ))}
+                    <div ref={messagesEndRef} />
+                  </div>
+                  <small className="muted">{provider.toUpperCase()} · {conversationId ? "Conversation saved" : "New conversation"}</small>
+                </div>
+              </div>
+            )}
+
+            {view === "voice" && (
+              <div className="panel page centred">
+                <Hologram state={stateName} />
+                <p>{interimTranscript || stateText[assistantState]}</p>
+                {micBlock}
+                {toggles}
+                <p className="muted">With the wake word on, say “Aegis” and then your request. Press Esc to stop an answer.</p>
+              </div>
+            )}
+
+            {view === "automation" && (
+              <div className="panel page">
+                <h3>Automation</h3>
+                <p className="muted">Click a command, or say it. Only approved actions can run.</p>
+                {buttons(AUTOMATIONS)}
+              </div>
+            )}
+
+            {view === "apps" && (
+              <div className="panel page">
+                <h3>Applications and websites</h3>
+                {buttons(APPLICATIONS)}
+              </div>
+            )}
+
+            {view === "monitor" && (
+              <div className="page-grid">
+                <Gauge icon="cpu" label="CPU" value={cpu === null ? "—" : `${cpu}%`} percent={cpu} history={history.cpu} />
+                <Gauge icon="ram" label="RAM" tone="purple" percent={ramPercent} history={history.ram}
+                  value={metrics?.ram ? `${gb(metrics.ram.used).toFixed(1)} GB` : "—"}
+                  detail={metrics?.ram ? `of ${gb(metrics.ram.total).toFixed(0)} GB` : undefined} />
+                <Gauge icon="data" label="Storage" percent={diskPercent} history={history.disk}
+                  value={diskPercent === null ? "—" : `${diskPercent}%`}
+                  detail={metrics?.disk ? `${gb(metrics.disk.used).toFixed(0)} of ${gb(metrics.disk.total).toFixed(0)} GB` : undefined} />
+                <div className="panel page span">
+                  <h3>Activity since this page opened</h3>
+                  {activityList(30)}
+                </div>
+              </div>
+            )}
+
+            {view === "memory" && (
+              <div className="split">
+                {conversationList}
+                <div className="panel page">
+                  <h3>Long-term memory and notes</h3>
+                  <ul className="events">
+                    {facts.length === 0 && <li className="none">Say “Remember that…” to save a note.</li>}
+                    {facts.map((fact) => (
+                      <li key={fact.id}>
+                        <div><span>{fact.content}</span></div>
+                        <button type="button" aria-label={`Forget ${fact.content}`} onClick={() => void updateFacts(`/${fact.id}`, { method: "DELETE" })}>×</button>
+                      </li>
+                    ))}
+                  </ul>
+                  <form
+                    className="add"
+                    onSubmit={(event) => {
+                      event.preventDefault();
+                      if (!newFact.trim()) return;
+                      void updateFacts("", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ content: newFact }) });
+                      setNewFact("");
+                    }}
+                  >
+                    <input value={newFact} onChange={(event) => setNewFact(event.target.value)} placeholder="Add a note" aria-label="Add a memory note" maxLength={300} />
+                    <button type="submit">Save</button>
+                  </form>
+                </div>
+              </div>
+            )}
+
+            {view === "calendar" && (
+              <div className="panel page">
+                <h3>Calendar and reminders</h3>
+                <form
+                  className="add"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    if (!newTitle.trim() || !newDue) return;
+                    void updateReminders("", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ title: newTitle, due: newDue }) });
+                    setNewTitle("");
+                    setNewDue("");
+                  }}
+                >
+                  <input value={newTitle} onChange={(event) => setNewTitle(event.target.value)} placeholder="Event name" aria-label="Event name" maxLength={120} required />
+                  <input type="datetime-local" value={newDue} onChange={(event) => setNewDue(event.target.value)} aria-label="Date and time" required />
+                  <button type="submit">Add</button>
+                </form>
+                {eventList(50, true)}
+                <p className="muted">A.E.G.I.S. reads a reminder aloud when it is due, while this page is open.</p>
+              </div>
+            )}
+
+            {view === "settings" && (
+              <div className="panel page">
+                <h3>Settings</h3>
+                {modePicker}
+                {toggles}
+                <p className="muted">Gemini key and model names are set in the .env file. Restart the backend after changing them.</p>
+              </div>
+            )}
+          </div>
+          {command}
         </section>
-      </div>
+      )}
     </main>
   );
 }
