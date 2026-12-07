@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from typing import Any, AsyncIterator
 
@@ -70,7 +71,55 @@ async def generate_response(
         return {"assistant_response": f"Neither Gemini nor the local AI engine is available. Gemini: {gemini_error} Local AI: {local_error}", "provider": "hybrid_error", "mode": normalized_mode}
 
 
+# Questions that usually need up-to-date information.
+WEB_WORDS = re.compile(
+    r"\b(search the web|look up|latest|news|today'?s|tonight|currently|right now|"
+    r"this (?:week|month|year)|weather|price of|exchange rate|who won|score)\b",
+    re.I,
+)
+SEARCH_TIMEOUT_SECONDS = 15.0
+
+
 async def stream_response(
+    message: str,
+    mode: str = "hybrid",
+    history: list[dict[str, Any]] | None = None,
+    web: bool = False,
+) -> AsyncIterator[dict[str, Any]]:
+    """Answer with Google Search when the question needs it, otherwise normally."""
+    searching = (
+        web
+        and mode in ("online", "hybrid")
+        and bool(settings.gemini_api_key)
+        and bool(WEB_WORDS.search(message))
+    )
+    if searching:
+        found: dict[str, Any] = {}
+        iterator = generate_online_response_stream(message, history, found=found).__aiter__()
+        try:
+            first = await asyncio.wait_for(anext(iterator), SEARCH_TIMEOUT_SECONDS)
+        except (TimeoutError, GeminiAPIError, GeminiConfigurationError, StopAsyncIteration) as error:
+            print(f"Web search failed: {error!r}")
+            yield {"type": "token", "text": "I could not search the web, so this may be out of date. "}
+        else:
+            yield {"type": "meta", "provider": "gemini_search", "model": settings.gemini_model, "mode": mode}
+            yield {"type": "token", "text": first}
+            try:
+                async for chunk in iterator:
+                    yield {"type": "token", "text": chunk}
+            except GeminiAPIError as error:
+                yield {"type": "error", "message": f"Gemini stream interrupted: {error}"}
+                return
+            sources = [{"url": url, "title": title} for url, title in found.get("sources", {}).items()]
+            yield {"type": "sources", "sources": sources[:5], "suggestions": found.get("suggestions", "")}
+            yield {"type": "done"}
+            return
+
+    async for item in _stream_answer(message, mode, history):
+        yield item
+
+
+async def _stream_answer(
     message: str,
     mode: str = "hybrid",
     history: list[dict[str, Any]] | None = None,
