@@ -4,8 +4,14 @@ import httpx
 from fastapi import APIRouter
 
 from app.core.config import settings
+from app.core.metrics import read_metrics
 
 router = APIRouter(prefix="/api/system", tags=["System"])
+
+
+@router.get("/metrics")
+async def system_metrics():
+    return read_metrics()
 
 
 @router.get("/status")

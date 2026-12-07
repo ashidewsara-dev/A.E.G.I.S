@@ -16,6 +16,7 @@ ALLOWED_APPS = {
     "file_explorer": ["explorer.exe"],
     "paint": ["mspaint.exe"],
     "task_manager": ["taskmgr.exe"],
+    "snipping_tool": ["snippingtool.exe"],
 }
 
 
@@ -37,6 +38,18 @@ def _find_chrome() -> str | None:
         if path.is_file():
             return str(path)
 
+    return None
+
+
+def _find_vscode() -> str | None:
+    """Find the installed Visual Studio Code executable."""
+    for base, folder in (
+        (os.environ.get("LOCALAPPDATA", ""), "Programs/Microsoft VS Code"),
+        (os.environ.get("PROGRAMFILES", "C:/Program Files"), "Microsoft VS Code"),
+    ):
+        path = Path(base) / folder / "Code.exe"
+        if base and path.is_file():
+            return str(path)
     return None
 
 
@@ -86,6 +99,12 @@ def open_application(app_name: str) -> dict:
 
     app_key = app_name.strip().lower().replace(" ", "_")
     command = ALLOWED_APPS.get(app_key)
+
+    if app_key == "vscode":
+        path = _find_vscode()
+        if not path:
+            raise RuntimeError("Visual Studio Code was not found on this computer.")
+        command = [path]
 
     if command is None:
         raise ValueError(
