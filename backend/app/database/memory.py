@@ -76,6 +76,24 @@ def initialize_database():
             ON messages(conversation_id, id)
         """)
 
+    with get_connection() as connection:
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS facts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                content TEXT NOT NULL UNIQUE,
+                created_at TEXT NOT NULL
+            )
+        """)
+
+    with get_connection() as connection:
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                due TEXT NOT NULL
+            )
+        """)
+
     print("A.E.G.I.S. Memory Database initialized.")
 
 
@@ -269,3 +287,59 @@ def delete_conversation(conversation_id: str) -> bool:
         )
 
         return cursor.rowcount > 0
+
+
+# ------------------------------------------------------------
+# Long-term facts that the user asked A.E.G.I.S. to remember
+# ------------------------------------------------------------
+
+SECRET_WORDS = ("password", "passcode", "api key", "pin number", "card number")
+
+
+def add_fact(content: str):
+    content = " ".join(content.split()).strip(" .")[:300]
+    if not content:
+        raise ValueError("There is nothing to remember.")
+    if any(word in content.lower() for word in SECRET_WORDS):
+        raise ValueError("I don't store passwords, keys or card details.")
+    with get_connection() as connection:
+        connection.execute(
+            "INSERT OR IGNORE INTO facts (content, created_at) VALUES (?, ?)",
+            (content, current_timestamp()),
+        )
+
+
+def list_facts() -> list[dict]:
+    try:
+        with get_connection() as connection:
+            rows = connection.execute("SELECT id, content FROM facts ORDER BY id").fetchall()
+    except sqlite3.OperationalError:
+        return []
+    return [dict(row) for row in rows]
+
+
+def delete_fact(fact_id: int) -> bool:
+    with get_connection() as connection:
+        return connection.execute("DELETE FROM facts WHERE id = ?", (fact_id,)).rowcount > 0
+
+
+# ------------------------------------------------------------
+# Calendar events and reminders (local time)
+# ------------------------------------------------------------
+
+def add_event(title: str, due: str):
+    with get_connection() as connection:
+        connection.execute("INSERT INTO events (title, due) VALUES (?, ?)", (title, due))
+
+
+def list_events(since: str) -> list[dict]:
+    with get_connection() as connection:
+        rows = connection.execute(
+            "SELECT id, title, due FROM events WHERE due >= ? ORDER BY due LIMIT 50", (since,)
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def delete_event(event_id: int):
+    with get_connection() as connection:
+        connection.execute("DELETE FROM events WHERE id = ?", (event_id,))
