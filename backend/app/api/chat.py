@@ -9,8 +9,7 @@ from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from app.automation.intent import detect_intent
-from app.automation.desktop import open_application, open_website
+from app.automation.commands import detect_command, run_command
 from app.core.config import settings
 from app.core.orchestrator import generate_response, stream_response
 from app.database.memory import (
@@ -30,6 +29,7 @@ class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=10000)
     mode: Literal["local", "online", "hybrid"] = "hybrid"
     conversation_id: str | None = None
+    web: bool = True
 
 
 def _prepare_chat(request: ChatRequest):
@@ -46,17 +46,12 @@ def _prepare_chat(request: ChatRequest):
 @router.post("/")
 async def chat(request: ChatRequest):
     conversation_id, history = _prepare_chat(request)
-    automation_intent = detect_intent(request.message)
-    if automation_intent:
+    command = detect_command(request.message)
+    if command:
         try:
-            if automation_intent["action"] == "open_app":
-                action_result = await asyncio.to_thread(open_application, automation_intent["target"])
-            elif automation_intent["action"] == "open_website":
-                action_result = await asyncio.to_thread(open_website, automation_intent["target"])
-            else:
-                raise ValueError("Unsupported automation action.")
-            result = {"assistant_response": action_result["message"], "provider": "automation", "model": "A.E.G.I.S. Automation Engine", "mode": request.mode, "automation": action_result}
-        except (ValueError, RuntimeError) as error:
+            answer = await asyncio.to_thread(run_command, command)
+            result = {"assistant_response": answer, "provider": "automation", "model": "A.E.G.I.S. Automation Engine", "mode": request.mode}
+        except (ValueError, RuntimeError, OSError) as error:
             result = {"assistant_response": f"I couldn't complete that action: {error}", "provider": "automation_error", "mode": request.mode}
     else:
         result = await generate_response(message=request.message, mode=request.mode, history=history)
@@ -71,38 +66,33 @@ async def chat(request: ChatRequest):
 async def chat_stream(request: ChatRequest):
     """Stream generated text as Server-Sent Events over a POST request."""
     conversation_id, history = _prepare_chat(request)
-    automation_intent = detect_intent(request.message)
+    command = detect_command(request.message)
 
     async def event_stream():
         full_response: list[str] = []
         yield f"data: {json.dumps({'type': 'conversation', 'conversation_id': conversation_id})}\n\n"
 
-        if automation_intent:
+        if command:
             try:
-                if automation_intent["action"] == "open_app":
-                    action_result = await asyncio.to_thread(open_application, automation_intent["target"])
-                elif automation_intent["action"] == "open_website":
-                    action_result = await asyncio.to_thread(open_website, automation_intent["target"])
-                else:
-                    raise ValueError("Unsupported automation action.")
-                result = {"message": action_result["message"], "provider": "automation", "model": "A.E.G.I.S. Automation Engine"}
-            except (ValueError, RuntimeError) as error:
-                result = {"message": f"I couldn't complete that action: {error}", "provider": "automation_error", "model": "A.E.G.I.S. Automation Engine"}
-            yield f"data: {json.dumps({'type': 'meta', 'provider': result['provider'], 'model': result['model'], 'mode': request.mode})}\n\n"
-            full_response.append(result["message"])
-            yield f"data: {json.dumps({'type': 'token', 'text': result['message']})}\n\n"
-            if result["provider"] == "automation":
-                save_message(conversation_id, "assistant", result["message"])
-                yield f"data: {json.dumps({'type': 'done'})}\n\n"
-            else:
-                yield f"data: {json.dumps({'type': 'error', 'message': result['message']})}\n\n"
+                answer = await asyncio.to_thread(run_command, command)
+                provider = "automation"
+            except (ValueError, RuntimeError, OSError) as error:
+                answer = f"I couldn't complete that action: {error}"
+                provider = "automation_error"
+            save_message(conversation_id, "assistant", answer)
+            for item in (
+                {"type": "meta", "provider": provider, "mode": request.mode},
+                {"type": "token", "text": answer},
+                {"type": "done"},
+            ):
+                yield f"data: {json.dumps(item)}\n\n"
             return
 
         started = time.perf_counter()
         provider = "unknown"
         saved = False
         try:
-            async for item in stream_response(request.message, request.mode, history):
+            async for item in stream_response(request.message, request.mode, history, web=request.web):
                 if item.get("type") == "meta":
                     provider = item.get("provider", provider)
                 elif item.get("type") == "token":
