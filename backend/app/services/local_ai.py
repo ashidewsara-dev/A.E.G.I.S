@@ -8,6 +8,7 @@ from typing import Any, AsyncIterator
 import httpx
 
 from app.core.config import settings
+from app.core.context import context_text
 from app.services.http import get_client
 
 
@@ -25,7 +26,7 @@ def _build_messages(
     message: str,
     history: list[dict[str, Any]] | None,
 ) -> list[dict[str, str]]:
-    messages = [{"role": "system", "content": LOCAL_SYSTEM_PROMPT}]
+    messages = [{"role": "system", "content": LOCAL_SYSTEM_PROMPT + context_text()}]
     if history:
         for item in history[-settings.chat_history_messages :]:
             role = item.get("role")
