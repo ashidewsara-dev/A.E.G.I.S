@@ -1,127 +1,62 @@
 # A.E.G.I.S.
 
-**Artificially Enhanced Guidance and Intelligent Support**
+**Artificially Enhanced Guidance and Intelligent Support** (version 2.0)
 
-A.E.G.I.S. is a modular, voice-first personal AI assistant. This source package contains the working Windows/laptop web application and FastAPI backend, with Gemini as the primary cloud model and Ollama/Qwen as the local provider and hybrid fallback.
+A voice-first personal assistant for Windows. Claude (Anthropic) is the cloud model, Ollama/Qwen is the local model and the offline fallback. The Android app is not part of this package yet.
 
-## Current implementation in this package
+## What it does
+- **Offline wake word:** say "Hey Jarvis". The backend listens with openWakeWord on your PC; audio never leaves the computer. The browser speech service opens only after the wake word.
+- **Voice and chat:** streaming answers spoken from the first phrase, hands-free follow-up listening, Local / Online / Hybrid modes.
+- **Claude with web search:** answers that need current facts show their sources.
+- **Memory:** "Remember that ...", "What do you remember about me", "Forget ...".
+- **Tasks and notes:** "Add a task to buy milk tomorrow at 5 pm", "What are my tasks", "Mark buy milk done", "Take a note that the exam is on Friday".
+- **Calendar and reminders** by voice, **PC control** (allow-listed apps, websites, volume, lock).
+- **Accounts:** email and password, stored on this PC (scrypt hashes, signed tokens). Each device gets an ID.
+- **Safety:** sensitive actions (lock, forget, delete) ask "yes or no" first. Every action is logged. Each answer is labelled "Local only" or "Sent to Claude (online)".
+- **Privacy controls:** turn chat history off, delete all history, see what is sent online.
+- **Measured performance:** p50/p95 latency per route in Settings.
+- **Sync API** for the future Android app (last-writer-wins, conflicts reported).
 
-- React + TypeScript + Vite friendly dashboard.
-- Chat, selectable Local / Online / Hybrid AI modes.
-- Gemini Interactions API integration (`gemini-3.8-flash` by default).
-- Ollama integration (`qwen2.5:3b` by default).
-- Hybrid routing: try Gemini first, then fall back to local Qwen.
-- SQLite conversation storage, history list, restore, and delete.
-- Browser speech recognition and browser text-to-speech with a live microphone visualizer and hands-free retry loop.
-- Allow-listed Windows application launching and HTTP(S) website opening through a separate automation API.
-- API status endpoint to check Gemini configuration and Ollama availability.
+## First-time setup (Windows PowerShell)
+1. Install Python 3.12, Node.js, and (for Local/Hybrid) Ollama, then `ollama pull qwen2.5:3b`.
+2. Copy `.env.example` to `.env` and set `ANTHROPIC_API_KEY=...` (get it at console.anthropic.com). The API needs paid credits. The default `claude-haiku-5-5` is the cheapest model; web search is billed per search.
+3. Run `.\setup.ps1`. It creates the virtual environment, installs the backend, the wake-word packages and the frontend.
+4. Run `.\start-backend.ps1` and `.\start-frontend.ps1` in two windows. Open http://localhost:5173 in Chrome or Edge.
+5. Create your account on the first screen. Turn on **Wake word**, allow the microphone, and say "Hey Jarvis".
 
-## Project status and limitations
+If the wake-word packages fail to install, run `.\.venv\Scripts\pip install -r backend\requirements-wake.txt` and read the error. Without them the app still works, using the older mode that listens for "Aegis" in the browser transcript (that mode sends audio to the browser's speech service).
 
-This is a **desktop/laptop MVP**, not yet the complete cross-platform product. The Android companion app, Gemini Live real-time audio streaming, a true background wake-word service, long-term personal-fact memory, and LLM-driven automation tool calling still need implementation and device testing. The current browser voice input uses the browser's SpeechRecognition API; recognition quality and language support depend on the browser and device. The current TTS uses installed browser voices and does not guarantee a male voice on every computer.
+## AI modes
+- **Hybrid (default):** Claude first. After 6 s without a first word, or on an error, it uses Qwen, and retries Claude after 60 s.
+- **Online:** Claude only. **Local:** Qwen only, works without internet.
 
-## Quick start (Windows PowerShell)
+## Settings (.env)
+| Setting | Default |
+|---|---|
+| `ANTHROPIC_API_KEY` | empty |
+| `ANTHROPIC_MODEL` | `claude-haiku-5-5` |
+| `CLAUDE_WEB_SEARCH_MAX_USES` | 2 |
+| `OLLAMA_MODEL` | `qwen2.5:3b` |
+| `DEFAULT_AI_MODE` | `hybrid` |
+| `AEGIS_REQUIRE_AUTH` | `true` (false = no login, one local user) |
+| `WAKE_WORD_ENABLED`, `WAKE_WORD_MODEL`, `WAKE_WORD_THRESHOLD` | on, `hey_jarvis`, 0.5 |
+| `WAKE_INPUT_DEVICE` | system default microphone |
 
-### 1. Requirements
+Wake word triggers too often: raise the threshold to 0.6-0.7. Misses you: lower it to 0.4.
 
-- Windows 10/11
-- Python 3.12 recommended
-- Node.js and npm
-- An internet connection for Gemini API calls
-- Ollama installed only if you want Local mode or offline fallback
+## Tests and evaluation
+    cd backend
+    ..\.venv\Scripts\python.exe -m pytest tests -q
+    ..\.venv\Scripts\python.exe diagnose.py        # checks Claude, Ollama, microphone
+    ..\.venv\Scripts\python.exe eval_latency.py    # writes data\eval_results.csv
 
-### 2. Prepare the backend
+## API (all under `/api`, token required unless auth is off)
+`auth/register|login|me`, `chat/`, `chat/conversations`, `wake/status|enable|pause|wait`, `tasks`, `notes`, `sync/changes|push`, `settings`, `actions`, `metrics/evaluation`, `automation/execute`, `system/status`. Docs: http://127.0.0.1:8000/docs
 
-From the project root:
+## Privacy
+- Data is in `backend/data/aegis_memory.db` on your PC. Keep `backend/data/secret.key` private.
+- Online and Hybrid mode send your message, recent messages, and your saved notes, tasks and events to Claude. Local mode and direct commands stay on the PC.
+- Automation uses a fixed allow-list; it never runs arbitrary shell commands.
 
-```powershell
-py -3.12 -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -r backend\requirements.txt
-Copy-Item .env.example .env
-```
-
-Open the root `.env` file and add your Gemini API key:
-
-```dotenv
-GEMINI_API_KEY=your_real_key_here
-```
-
-Get a key from [Google AI Studio](https://aistudio.google.com/api-keys). Keep the key in `.env`; never put it in React code or commit it to GitHub.
-
-Start the backend:
-
-```powershell
-cd backend
-python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
-```
-
-Keep this terminal open. API docs: http://127.0.0.1:8000/docs
-
-### 3. Prepare the frontend
-
-Open a second terminal at the project root:
-
-```powershell
-cd frontend
-npm ci
-npm run dev
-```
-
-Open http://localhost:5173.
-
-### 4. AI modes
-
-- **Hybrid (default):** Gemini first; if the key, network, quota, or Gemini service is unavailable, A.E.G.I.S. tries local Qwen.
-- **Online:** Gemini only. It reports an error rather than silently switching providers.
-- **Local:** Ollama/Qwen only. It works without an internet connection once Ollama and the model are installed.
-
-To use local mode, install Ollama and download the model once:
-
-```powershell
-ollama pull qwen2.5:3b
-```
-
-The project keeps Ollama models wherever your Ollama `OLLAMA_MODELS` setting points. A.E.G.I.S. does not download models automatically.
-
-## Daily startup
-
-1. Start the Ollama desktop app if using Local or Hybrid fallback.
-2. Start FastAPI in `backend`.
-3. Start Vite in `frontend`.
-4. Open http://localhost:5173.
-
-## Configuration
-
-See `.env.example`. The main settings are:
-
-| Setting | Default | Purpose |
-|---|---|---|
-| `GEMINI_API_KEY` | empty | Gemini API key (backend only) |
-| `GEMINI_MODEL` | `gemini-3.8-flash` | Cloud text model |
-| `GEMINI_THINKING_LEVEL` | `low` | Lower-latency reasoning setting |
-| `OLLAMA_BASE_URL` | `http://127.0.0.1:11434` | Ollama server address |
-| `OLLAMA_MODEL` | `qwen2.5:3b` | Local model |
-| `DEFAULT_AI_MODE` | `hybrid` | Initial routing mode |
-
-## API endpoints
-
-- `GET /health` — backend health.
-- `GET /api/system/status` — Gemini key configuration and Ollama/model availability.
-- `POST /api/chat/` — chat with selected provider mode and conversation ID.
-- `GET /api/chat/conversations` — list saved conversations.
-- `GET /api/chat/conversations/{id}/messages` — read a conversation.
-- `DELETE /api/chat/conversations/{id}` — delete a conversation.
-- `POST /api/automation/execute` — run one allow-listed desktop action.
-
-## Data and privacy
-
-- Conversation messages are saved in `backend/data/aegis_memory.db` on your computer.
-- The Gemini request sends the recent conversation history needed for context. The Interactions API request sets `store=false`, so this app does not ask Gemini to persist a second server-side interaction record. Google API processing and free/paid tier data-use policies still apply; do not send passwords, API keys, or highly sensitive material.
-- For local-only conversations, text is sent to the local Ollama server.
-- The Gemini API key is read only by the backend from `.env`.
-- Automation supports a fixed allow-list of apps and HTTP(S) website URLs. It does not execute arbitrary shell commands.
-
-## Development roadmap
-
-See [docs/roadmap.md](docs/roadmap.md) and [docs/architecture.md](docs/architecture.md).
+## Not done yet
+Android app and its sync client, Windows-service wake word (it runs while the backend runs), a custom "Aegis" wake model (openWakeWord ships "hey jarvis").
