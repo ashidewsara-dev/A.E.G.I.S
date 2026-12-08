@@ -23,15 +23,15 @@ async def measure(name, stream):
             text += chunk
         total = time.perf_counter() - started
         print(f"{name}: first words {first:.1f}s, full answer {total:.1f}s, {len(text)} characters")
-    except RuntimeError as error:
+    except RuntimeError as error:  # includes ClaudeAPIError
         print(f"{name}: FAILED after {time.perf_counter() - started:.1f}s - {error}")
 
 
 async def main():
     question = "Say hello in one sentence."
-    print(f"Gemini model: {settings.gemini_model} (key set: {bool(settings.gemini_api_key)})")
+    print(f"Claude model: {settings.anthropic_model} (key set: {bool(settings.anthropic_api_key)})")
     print(f"Local model:  {settings.ollama_model}")
-    await measure("Gemini", generate_online_response_stream(question))
+    await measure("Claude", generate_online_response_stream(question))
     await measure("Local, run 1 (may include loading)", generate_local_response_stream(question))
     await measure("Local, run 2 (already loaded)", generate_local_response_stream(question))
     try:
