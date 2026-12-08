@@ -1,0 +1,5 @@
+# Offline "Hey Jarvis" wake word. Installed separately so a problem here
+# never stops the rest of A.E.G.I.S. from installing.
+openwakeword>=0.6,<1.0
+sounddevice>=0.4,<1.0
+numpy>=1.26
