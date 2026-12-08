@@ -1,4 +1,4 @@
-"""Gemini cloud AI provider using Google's Interactions API."""
+"""Claude (Anthropic) cloud AI provider using the Messages API with streaming."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from app.core.context import context_text
 from app.services.http import get_client
 
 
-SYSTEM_INSTRUCTION = """You are A.E.G.I.S. (Artificially Enhanced Guidance and Intelligent Support),
+SYSTEM_INSTRUCTION = """You are A.E.G.I.S. (Artificial Intelligence for Enhanced Guidance and Intelligent Support),
 a helpful personal AI assistant. Be accurate, friendly, and clear. Give direct
 answers first, then useful detail. When you are unsure, say so. Do not claim to
 have performed actions on the user's computer unless an approved A.E.G.I.S. tool
@@ -22,131 +22,185 @@ with a short sentence, use plain text without Markdown, and keep it to a few
 sentences unless the user asks for detail.
 """.strip()
 
-
-def _thinking_level() -> str:
-    if settings.gemini_thinking_level:
-        return settings.gemini_thinking_level
-    return "minimal" if "flash-lite" in settings.gemini_model else "low"
-
-
-class GeminiConfigurationError(RuntimeError):
-    """Raised when Gemini has not been configured."""
+SEARCH_INSTRUCTION = (
+    "\n\nYou may search the web for current facts. Do not announce that you are "
+    "searching. Answer in the same short spoken style, without links or citations "
+    "in the text."
+)
 
 
-class GeminiAPIError(RuntimeError):
-    """Raised when the Gemini API request fails or returns no text."""
+class ClaudeConfigurationError(RuntimeError):
+    """Raised when Claude has not been configured."""
 
 
-def _build_interaction_history(
+class ClaudeAPIError(RuntimeError):
+    """Raised when the Claude API request fails or returns no text."""
+
+
+def _build_messages(
     history: list[dict[str, Any]] | None,
     current_message: str,
-) -> list[dict[str, Any]]:
-    steps: list[dict[str, Any]] = []
+) -> list[dict[str, str]]:
+    """Convert stored history into a valid Claude conversation.
+
+    Claude needs the conversation to start with the user and to alternate
+    roles, so leading assistant turns are dropped and neighbours with the same
+    role are merged.
+    """
+    turns: list[dict[str, str]] = []
     for item in (history or [])[-settings.chat_history_messages :]:
         role = item.get("role")
         content = str(item.get("content", "")).strip()
         if role not in ("user", "assistant") or not content:
             continue
         content = content[-settings.chat_history_chars_per_message :]
-        steps.append({
-            "type": "user_input" if role == "user" else "model_output",
-            "content": [{"type": "text", "text": content}],
-        })
-    steps.append({
-        "type": "user_input",
-        "content": [{"type": "text", "text": current_message.strip()}],
-    })
-    return steps
+        if turns and turns[-1]["role"] == role:
+            turns[-1]["content"] += "\n" + content
+        elif turns or role == "user":
+            turns.append({"role": role, "content": content})
+
+    current = current_message.strip()
+    if turns and turns[-1]["role"] == "user":
+        turns[-1]["content"] += "\n" + current
+    else:
+        turns.append({"role": "user", "content": current})
+    return turns
 
 
-def _extract_output_text(payload: dict[str, Any]) -> str:
-    """Extract text from the non-streaming Interactions API response shape."""
-    direct_text = payload.get("output_text")
-    if isinstance(direct_text, str) and direct_text.strip():
-        return direct_text.strip()
-
-    chunks: list[str] = []
-    steps = payload.get("steps", [])
-    if isinstance(steps, list):
-        for step in reversed(steps):
-            if not isinstance(step, dict) or step.get("type") != "model_output":
-                continue
-            content = step.get("content", [])
-            if not isinstance(content, list):
-                continue
-            for part in content:
-                if isinstance(part, dict) and part.get("type") == "text":
-                    text = part.get("text")
-                    if isinstance(text, str):
-                        chunks.append(text)
-            if chunks:
-                break
-    return "".join(chunks).strip()
-
-
-def _collect_sources(node: Any, found: dict[str, Any]) -> None:
-    """Gather citations and Google's search suggestions from a stream event."""
-    if isinstance(node, dict):
-        if node.get("type") == "url_citation" and str(node.get("url", "")).startswith("https://"):
-            found.setdefault("sources", {})[node["url"]] = str(node.get("title") or "source")
-        if isinstance(node.get("search_suggestions"), str):
-            found["suggestions"] = node["search_suggestions"]
-        for value in node.values():
-            _collect_sources(value, found)
-    elif isinstance(node, list):
-        for value in node:
-            _collect_sources(value, found)
-
-
-def _error_detail(status: int) -> str:
-    if status in (401, 403):
-        return "Gemini rejected the API key or the project is not allowed to use this model."
-    if status == 429:
-        return "Gemini rate limit or quota reached. Check Google AI Studio usage and limits."
+def _error_detail(status: int, api_message: str = "") -> str:
+    if status == 401:
+        return "Claude rejected the API key. Check ANTHROPIC_API_KEY in the .env file."
+    if status == 403:
+        return "This API key is not allowed to use that Claude model or feature."
     if status == 404:
-        return f"Gemini model or API endpoint was not found. Check GEMINI_MODEL ({settings.gemini_model})."
-    return f"Gemini returned HTTP {status}. Check the backend logs and API configuration."
+        return f"The Claude model was not found. Check ANTHROPIC_MODEL ({settings.anthropic_model})."
+    if status == 429:
+        return "Claude rate limit reached. Please wait a moment and try again."
+    if status in (500, 502, 503, 504, 529):
+        return "Claude is overloaded or temporarily unavailable."
+    if status == 400 and "credit" in api_message.lower():
+        return "Your Anthropic credit balance is too low. Add credits in the Anthropic Console."
+    if status == 400 and api_message:
+        return f"Claude rejected the request: {api_message[:200]}"
+    return f"Claude returned HTTP {status}. Check the backend logs and API configuration."
+
+
+def _collect_search_results(block: dict[str, Any], found: dict[str, Any]) -> None:
+    content = block.get("content")
+    if not isinstance(content, list):
+        return
+    for item in content:
+        if (
+            isinstance(item, dict)
+            and item.get("type") == "web_search_result"
+            and str(item.get("url", "")).startswith("https://")
+        ):
+            found.setdefault("sources", {}).setdefault(
+                item["url"], str(item.get("title") or "source")
+            )
+
+
+def _handle_event(
+    event: dict[str, Any],
+    state: dict[str, Any],
+    found: dict[str, Any] | None,
+) -> str | None:
+    """Process one stream event. Returns a text chunk to speak, if any."""
+    kind = event.get("type")
+
+    if kind == "error":
+        error = event.get("error") or {}
+        if error.get("type") == "overloaded_error":
+            raise ClaudeAPIError(_error_detail(529))
+        raise ClaudeAPIError(str(error.get("message") or "Claude streaming request failed."))
+
+    if kind == "content_block_start":
+        block = event.get("content_block") or {}
+        block_type = block.get("type")
+        if block_type == "text" and state["received_text"]:
+            state["need_space"] = True
+        elif block_type == "server_tool_use" and found is not None:
+            found["searched"] = True
+        elif block_type == "web_search_tool_result" and found is not None:
+            _collect_search_results(block, found)
+        return None
+
+    if kind == "content_block_delta":
+        delta = event.get("delta") or {}
+        if delta.get("type") == "text_delta":
+            chunk = delta.get("text")
+            if isinstance(chunk, str) and chunk:
+                if state["need_space"] and not chunk[:1].isspace():
+                    chunk = " " + chunk
+                state["need_space"] = False
+                state["received_text"] = True
+                return chunk
+        elif delta.get("type") == "citations_delta" and found is not None:
+            citation = delta.get("citation") or {}
+            url = str(citation.get("url", ""))
+            if url.startswith("https://"):
+                found.setdefault("sources", {}).setdefault(
+                    url, str(citation.get("title") or "source")
+                )
+        return None
+
+    if kind == "message_delta":
+        reason = (event.get("delta") or {}).get("stop_reason")
+        if reason:
+            state["stop_reason"] = reason
+    return None
 
 
 async def generate_online_response_stream(
     message: str,
     history: list[dict[str, Any]] | None = None,
     found: dict[str, Any] | None = None,
+    context: str | None = None,
 ) -> AsyncIterator[str]:
-    """Yield text deltas. Passing a "found" dict turns on Google Search."""
-    if not settings.gemini_api_key:
-        raise GeminiConfigurationError(
-            "Gemini is not configured. Add GEMINI_API_KEY to the project-root .env file."
+    """Yield text deltas. Passing a "found" dict turns on Claude web search."""
+    if not settings.anthropic_api_key:
+        raise ClaudeConfigurationError(
+            "Claude is not configured. Add ANTHROPIC_API_KEY to the project-root .env file."
         )
 
-    payload = {
-        "model": settings.gemini_model,
-        "input": _build_interaction_history(history, message),
-        "system_instruction": SYSTEM_INSTRUCTION + context_text(),
-        "generation_config": {
-            "thinking_level": _thinking_level(),
-            "max_output_tokens": settings.gemini_max_output_tokens,
-        },
-        "store": False,
+    extra = context if context is not None else context_text()
+    system = SYSTEM_INSTRUCTION + (SEARCH_INSTRUCTION if found is not None else "") + extra
+    # Haiku 5.5 rejects custom temperature/top_p, so only plain settings are sent.
+    payload: dict[str, Any] = {
+        "model": settings.anthropic_model,
+        "max_tokens": settings.claude_max_output_tokens,
+        "system": system,
+        "messages": _build_messages(history, message),
         "stream": True,
     }
     if found is not None:
-        payload["tools"] = [{"type": "google_search"}]
-    timeout = httpx.Timeout(settings.gemini_timeout_seconds, connect=15.0)
+        payload["tools"] = [{
+            "type": "web_search_20250305",
+            "name": "web_search",
+            "max_uses": settings.claude_web_search_max_uses,
+        }]
+    timeout = httpx.Timeout(settings.claude_timeout_seconds, connect=15.0)
     headers = {
-        "Content-Type": "application/json",
-        "Accept": "text/event-stream",
-        "x-goog-api-key": settings.gemini_api_key,
+        "content-type": "application/json",
+        "accept": "text/event-stream",
+        "x-api-key": settings.anthropic_api_key,
+        "anthropic-version": settings.anthropic_version,
     }
-    received_text = False
+    state: dict[str, Any] = {"received_text": False, "need_space": False, "stop_reason": None}
 
     try:
         async with get_client().stream(
-            "POST", settings.gemini_api_url, headers=headers, json=payload,
+            "POST", settings.anthropic_api_url, headers=headers, json=payload,
             timeout=timeout,
         ) as response:
             if response.is_error:
-                raise GeminiAPIError(_error_detail(response.status_code))
+                body = await response.aread()
+                api_message = ""
+                try:
+                    api_message = str(json.loads(body).get("error", {}).get("message", ""))
+                except (ValueError, AttributeError):
+                    pass
+                raise ClaudeAPIError(_error_detail(response.status_code, api_message))
 
             data_lines: list[str] = []
             async for line in response.aiter_lines():
@@ -159,61 +213,45 @@ async def generate_online_response_stream(
                         event = json.loads(raw_data)
                     except json.JSONDecodeError:
                         continue
-
-                    if found is not None:
-                        _collect_sources(event, found)
-
-                    if event.get("event_type") == "error":
-                        error = event.get("error", {})
-                        raise GeminiAPIError(
-                            str(error.get("message") or "Gemini streaming request failed.")
-                        )
-
-                    if event.get("event_type") == "step.delta":
-                        delta = event.get("delta", {})
-                        if isinstance(delta, dict) and delta.get("type") == "text":
-                            chunk = delta.get("text")
-                            if isinstance(chunk, str) and chunk:
-                                received_text = True
-                                yield chunk
+                    chunk = _handle_event(event, state, found)
+                    if chunk:
+                        yield chunk
                     continue
-
                 if line.startswith("data:"):
                     data_lines.append(line[5:].strip())
 
-            # Process a final SSE data frame even if the stream omitted its blank line.
+            # Process a final data frame even if the stream omitted its blank line.
             if data_lines:
                 try:
-                    event = json.loads("\n".join(data_lines))
-                    delta = event.get("delta", {})
-                    if event.get("event_type") == "step.delta" and delta.get("type") == "text":
-                        chunk = delta.get("text")
-                        if isinstance(chunk, str) and chunk:
-                            received_text = True
-                            yield chunk
+                    chunk = _handle_event(json.loads("\n".join(data_lines)), state, found)
                 except (json.JSONDecodeError, AttributeError):
-                    pass
+                    chunk = None
+                if chunk:
+                    yield chunk
 
     except httpx.TimeoutException as exc:
-        raise GeminiAPIError("Gemini did not respond before the timeout. Please try again.") from exc
+        raise ClaudeAPIError("Claude did not respond before the timeout. Please try again.") from exc
     except httpx.ConnectError as exc:
-        raise GeminiAPIError("Could not reach the Gemini API. Check your internet connection.") from exc
+        raise ClaudeAPIError("Could not reach the Claude API. Check your internet connection.") from exc
     except httpx.RequestError as exc:
-        raise GeminiAPIError("A network error occurred while contacting Gemini.") from exc
+        raise ClaudeAPIError("A network error occurred while contacting Claude.") from exc
 
-    if not received_text:
-        raise GeminiAPIError("Gemini completed without a text response.")
+    if not state["received_text"]:
+        if state["stop_reason"] == "refusal":
+            raise ClaudeAPIError("Claude declined to answer that request.")
+        raise ClaudeAPIError("Claude completed without a text response.")
 
 
-# Keep the existing non-streaming interface available for other backend callers.
+# Keep a complete-response interface available for other backend callers.
 async def generate_online_response(
     message: str,
     history: list[dict[str, Any]] | None = None,
+    context: str | None = None,
 ) -> str:
     chunks: list[str] = []
-    async for chunk in generate_online_response_stream(message, history):
+    async for chunk in generate_online_response_stream(message, history, context=context):
         chunks.append(chunk)
     answer = "".join(chunks).strip()
     if not answer:
-        raise GeminiAPIError("Gemini completed without a text response.")
+        raise ClaudeAPIError("Claude completed without a text response.")
     return answer

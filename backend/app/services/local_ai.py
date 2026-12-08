@@ -25,8 +25,10 @@ LOCAL_SYSTEM_PROMPT = (
 def _build_messages(
     message: str,
     history: list[dict[str, Any]] | None,
+    context: str | None = None,
 ) -> list[dict[str, str]]:
-    messages = [{"role": "system", "content": LOCAL_SYSTEM_PROMPT + context_text()}]
+    extra = context if context is not None else context_text()
+    messages = [{"role": "system", "content": LOCAL_SYSTEM_PROMPT + extra}]
     if history:
         for item in history[-settings.chat_history_messages :]:
             role = item.get("role")
@@ -75,11 +77,12 @@ async def warm_up_local_model() -> None:
 async def generate_local_response_stream(
     message: str,
     history: list[dict[str, Any]] | None = None,
+    context: str | None = None,
 ) -> AsyncIterator[str]:
     """Yield Qwen text chunks as Ollama produces them."""
     payload = {
         "model": settings.ollama_model,
-        "messages": _build_messages(message, history),
+        "messages": _build_messages(message, history, context),
         "stream": True,
         "keep_alive": settings.ollama_keep_alive,
         "options": _options(),
@@ -129,9 +132,10 @@ async def generate_local_response_stream(
 async def generate_local_response(
     message: str,
     history: list[dict[str, Any]] | None = None,
+    context: str | None = None,
 ) -> str:
     chunks: list[str] = []
-    async for chunk in generate_local_response_stream(message, history):
+    async for chunk in generate_local_response_stream(message, history, context):
         chunks.append(chunk)
     answer = "".join(chunks).strip()
     if not answer:

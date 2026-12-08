@@ -94,10 +94,22 @@ def initialize_database():
             )
         """)
 
+    # Conversations belong to a user (older databases get the column added).
+    with get_connection() as connection:
+        columns = [row["name"] for row in connection.execute("PRAGMA table_info(conversations)")]
+        if "user_id" not in columns:
+            connection.execute("ALTER TABLE conversations ADD COLUMN user_id INTEGER")
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_conversations_user ON conversations(user_id, updated_at)"
+        )
+
+    from app.database.records import initialize_records
+
+    initialize_records()
     print("A.E.G.I.S. Memory Database initialized.")
 
 
-def create_conversation(title: str = "New Conversation") -> str:
+def create_conversation(title: str = "New Conversation", user_id: int | None = None) -> str:
     """Create a new conversation and return its ID."""
 
     conversation_id = str(uuid.uuid4())
@@ -107,30 +119,39 @@ def create_conversation(title: str = "New Conversation") -> str:
         connection.execute(
             """
             INSERT INTO conversations (
-                id, title, created_at, updated_at
+                id, title, created_at, updated_at, user_id
             )
-            VALUES (?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?)
             """,
             (
                 conversation_id,
                 title,
                 timestamp,
-                timestamp
+                timestamp,
+                user_id
             )
         )
 
     return conversation_id
 
-def conversation_exists(conversation_id: str) -> bool:
-    """Check whether a conversation exists in the database."""
+def conversation_exists(conversation_id: str, user_id: int | None = None) -> bool:
+    """Check whether a conversation exists (and belongs to the user, if given)."""
 
     with get_connection() as connection:
-        result = connection.execute(
-            "SELECT 1 FROM conversations WHERE id = ?",
-            (conversation_id,)
-        ).fetchone()
+        if user_id is None:
+            result = connection.execute(
+                "SELECT 1 FROM conversations WHERE id = ?",
+                (conversation_id,)
+            ).fetchone()
+        else:
+            result = connection.execute(
+                "SELECT 1 FROM conversations WHERE id = ? AND user_id = ?",
+                (conversation_id, user_id)
+            ).fetchone()
 
     return result is not None
+
+
 def save_message(
     conversation_id: str,
     role: MessageRole,
@@ -224,15 +245,18 @@ def get_recent_messages(
 
 
 def get_all_conversations(
-    limit: int = 50
+    limit: int = 50,
+    user_id: int | None = None,
 ) -> list[dict]:
-    """Retrieve recent conversation summaries."""
+    """Retrieve recent conversation summaries (for one user, if given)."""
 
     limit = max(1, min(limit, 200))
+    where = "" if user_id is None else "WHERE c.user_id = ?"
+    params: tuple = (limit,) if user_id is None else (user_id, limit)
 
     with get_connection() as connection:
         rows = connection.execute(
-            """
+            f"""
             SELECT
                 c.id,
                 c.title,
@@ -242,11 +266,12 @@ def get_all_conversations(
             FROM conversations c
             LEFT JOIN messages m
                 ON c.id = m.conversation_id
+            {where}
             GROUP BY c.id
             ORDER BY c.updated_at DESC
             LIMIT ?
             """,
-            (limit,)
+            params
         ).fetchall()
 
     return [
@@ -277,16 +302,32 @@ def get_conversation_messages(
     ]
 
 
-def delete_conversation(conversation_id: str) -> bool:
+def delete_conversation(conversation_id: str, user_id: int | None = None) -> bool:
     """Delete a conversation and its associated messages."""
 
     with get_connection() as connection:
-        cursor = connection.execute(
-            "DELETE FROM conversations WHERE id = ?",
-            (conversation_id,)
-        )
+        if user_id is None:
+            cursor = connection.execute(
+                "DELETE FROM conversations WHERE id = ?",
+                (conversation_id,)
+            )
+        else:
+            cursor = connection.execute(
+                "DELETE FROM conversations WHERE id = ? AND user_id = ?",
+                (conversation_id, user_id)
+            )
 
         return cursor.rowcount > 0
+
+
+def delete_all_conversations(user_id: int) -> int:
+    """Delete every saved conversation of a user. Returns how many were removed."""
+
+    with get_connection() as connection:
+        return connection.execute(
+            "DELETE FROM conversations WHERE user_id = ?",
+            (user_id,)
+        ).rowcount
 
 
 # ------------------------------------------------------------

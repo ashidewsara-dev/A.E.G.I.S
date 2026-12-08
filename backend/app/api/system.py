@@ -1,12 +1,13 @@
 """Small diagnostics endpoint used by the dashboard and setup checks."""
 
 import httpx
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 
+from app.api.deps import require_user
 from app.core.config import settings
 from app.core.metrics import read_metrics
 
-router = APIRouter(prefix="/api/system", tags=["System"])
+router = APIRouter(prefix="/api/system", tags=["System"], dependencies=[Depends(require_user)])
 
 
 @router.get("/metrics")
@@ -36,9 +37,9 @@ async def system_status():
     return {
         "name": "A.E.G.I.S.",
         "status": "healthy",
-        "gemini": {
-            "configured": bool(settings.gemini_api_key),
-            "model": settings.gemini_model,
+        "claude": {
+            "configured": bool(settings.anthropic_api_key),
+            "model": settings.anthropic_model,
         },
         "ollama": {
             "available": ollama_available,

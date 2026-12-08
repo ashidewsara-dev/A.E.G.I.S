@@ -9,9 +9,12 @@ import re
 from datetime import datetime
 from pathlib import Path
 
+from app.automation import confirm
 from app.automation.desktop import open_application, open_website
 from app.automation.intent import detect_intent
+from app.automation.personal import detect_personal, run_personal
 from app.automation.reminders import detect_reminder, run_reminder
+from app.database import records
 from app.database.memory import add_fact, delete_fact, list_facts
 
 # Windows virtual key codes: (code, number of presses)
@@ -41,6 +44,9 @@ def detect_command(message: str) -> dict | None:
     reminder = detect_reminder(message)
     if reminder:
         return reminder
+    personal = detect_personal(message)
+    if personal:
+        return personal
 
     original = " ".join(message.split()).rstrip(" .!?")
     text = re.sub(r"^(?:please |can you |could you )+", "", original.lower())
@@ -75,11 +81,13 @@ def _require_windows():
         raise RuntimeError("This action only works on Windows.")
 
 
-def run_command(command: dict) -> str:
+def run_command(command: dict, user_id: int = 0) -> str:
     """Run a detected command and return the sentence to say."""
     action, target = command["action"], command["target"]
     if action.startswith("reminder_"):
         return run_reminder(command)
+    if action.startswith(("task_", "note_")):
+        return run_personal(command, user_id)
     if action == "open_app":
         return open_application(target)["message"]
     if action == "open_website":
@@ -122,3 +130,35 @@ def run_command(command: dict) -> str:
         os.startfile(SETTINGS_PAGES[target])
         return f"Opening {target}."
     raise ValueError("Unsupported command.")
+
+
+def handle_message(message: str, user_id: int, device_id: str | None = None) -> dict | None:
+    """Detect, confirm, run and log a command. Returns None for ordinary chat.
+
+    The result is {"answer": text, "action": name, "status": status}.
+    Sensitive actions first ask for a yes, and the choice is written to the log.
+    """
+    state, pending = confirm.answer(user_id, message)
+    if state == "cancelled" and pending:
+        records.log_action(user_id, pending["action"], "cancelled", device_id=device_id)
+        return {"answer": "Okay, cancelled.", "action": pending["action"], "status": "cancelled"}
+    if state == "confirmed" and pending:
+        command, confirmed = pending, True
+    else:
+        command, confirmed = detect_command(message), False
+    if command is None:
+        return None
+
+    action = command["action"]
+    if confirm.needs_confirmation(command) and not confirmed:
+        records.log_action(user_id, action, "confirmation_requested", device_id=device_id)
+        return {"answer": confirm.ask(user_id, command), "action": action, "status": "confirmation_requested"}
+
+    try:
+        answer = run_command(command, user_id)
+        status = "success"
+    except (ValueError, RuntimeError, OSError) as error:
+        answer = f"I couldn't complete that action: {error}"
+        status = "failed"
+    records.log_action(user_id, action, status, detail=command["target"][:60] if status == "failed" else "", device_id=device_id)
+    return {"answer": answer, "action": action, "status": status}
