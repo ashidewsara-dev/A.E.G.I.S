@@ -7,6 +7,8 @@ import Hologram from "./components/Hologram";
 import { Gauge, Icon, Ring, Spark } from "./components/ui";
 import Wave from "./components/Wave";
 import { voice } from "./voice/energy";
+import { API_BASE_URL, JSON_HEADERS, apiFetch, type User } from "./api";
+import { SecurityPanel, TasksNotes } from "./components/PersonalPanels";
 
 type Mode = "local" | "online" | "hybrid";
 
@@ -22,12 +24,16 @@ type Message = {
   content: string;
   sources?: { url: string; title: string }[];
   suggestions?: string;
+  provider?: string;
+  sentOnline?: boolean;
+  fallbackReason?: string;
+  confirm?: boolean;
 };
 
 type Fact = { id: number; content: string };
 
 type SystemStatus = {
-  gemini: { configured: boolean; model: string };
+  claude: { configured: boolean; model: string };
   ollama: { available: boolean; model: string };
 };
 
@@ -48,6 +54,7 @@ const VIEWS = [
   ["memory", "Memory & History", "data"],
   ["apps", "Applications", "apps"],
   ["calendar", "Calendar & Reminders", "calendar"],
+  ["tasks", "Tasks & Notes", "notes"],
   ["settings", "Settings", "gear"],
 ] as const;
 
@@ -121,7 +128,6 @@ type SpeechWindow = Window & {
   webkitSpeechRecognition?: new () => SpeechRecognitionInstance;
 };
 
-const API_BASE_URL = (import.meta.env.VITE_API_URL || "http://127.0.0.1:8000").replace(/\/+$/, "");
 const API_URL = `${API_BASE_URL}/api/chat/`;
 const HISTORY_URL = `${API_BASE_URL}/api/chat/conversations`;
 const STORAGE_KEY = "aegis_conversation_id";
@@ -132,8 +138,18 @@ const FINAL_SILENCE_MS = 500; // shorter pause once the browser marks the text f
 const TEXT_WAIT_MS = 1500; // longest the on-screen text waits for the voice
 const BARGE_IN_LEVEL = 0.12; // raise if A.E.G.I.S. interrupts itself through speakers
 const BARGE_IN_FRAMES = 18; // about 300 ms of sustained speech
+const WAKE_WINDOW_MS = 30000; // after "Hey Jarvis", how long the next sentence is accepted as a request
 
-function App() {
+const PROVIDER_LABELS: Record<string, string> = {
+  claude: "Claude · online",
+  claude_search: "Claude + web search · online",
+  ollama: "Local Qwen · on this PC",
+  ollama_fallback: "Local Qwen · Claude unavailable",
+  automation: "Direct command · on this PC",
+  automation_error: "Direct command · on this PC",
+};
+
+function App({ user, onSignOut }: { user: User; onSignOut: () => void }) {
   // ------------------------------------------
   // APPLICATION STATE
   // ------------------------------------------
@@ -154,7 +170,7 @@ function App() {
     {
       role: "assistant",
       content:
-        "Hello, ASHI. I'm A.E.G.I.S. Your personal AI assistant is ready. How can I help you today?",
+        "Hello, Commander. I'm A.E.G.I.S. Your personal AI assistant is ready. How can I help you today?",
     },
   ]);
 
@@ -216,10 +232,17 @@ function App() {
   const backendUp = status !== null;
   const wakeRef = useRef(false);
   const awakeUntilRef = useRef(0);
+  // Offline wake word ("Hey Jarvis") running in the backend.
+  const [wakeBackend, setWakeBackend] = useState(false);
+  const wakeBackendRef = useRef(false);
+  const wakeSeqRef = useRef(0);
+  const followUpRef = useRef(false);
+  const onWakeRef = useRef<() => void>(() => {});
+  const fallbackWakeRef = useRef<(reason: string) => void>(() => {});
 
   const updateFacts = useCallback(async (path = "", options?: RequestInit) => {
     try {
-      const response = await fetch(`${API_BASE_URL}/api/memory${path}`, options);
+      const response = await apiFetch(`${API_BASE_URL}/api/memory${path}`, options);
       const data = await response.json();
       if (!response.ok) {
         window.alert(data.detail ?? "Memory could not be updated.");
@@ -234,9 +257,9 @@ function App() {
   useEffect(() => {
     const check = async () => {
       try {
-        const response = await fetch(`${API_BASE_URL}/api/system/status`);
+        const response = await apiFetch(`${API_BASE_URL}/api/system/status`);
         const data = await response.json();
-        setStatus(data.ollama && data.gemini ? data : null);
+        setStatus(data.ollama && data.claude ? data : null);
       } catch {
         setStatus(null);
       }
@@ -257,6 +280,7 @@ function App() {
   const [newTitle, setNewTitle] = useState("");
   const [newDue, setNewDue] = useState("");
   const [responseSpeed, setResponseSpeed] = useState<number | null>(null);
+  const [dataVersion, setDataVersion] = useState(0); // bumps after each chat turn so Tasks and Notes refresh
   const [notice, setNotice] = useState("");
   const announcedRef = useRef(new Set<number>());
   const commandRef = useRef<HTMLInputElement>(null);
@@ -272,7 +296,7 @@ function App() {
   useEffect(() => {
     const read = async () => {
       try {
-        const response = await fetch(`${API_BASE_URL}/api/system/metrics`);
+        const response = await apiFetch(`${API_BASE_URL}/api/system/metrics`);
         if (!response.ok) throw new Error("unavailable");
         const data: Metrics = await response.json();
         setMetrics(data);
@@ -304,7 +328,7 @@ function App() {
 
   const updateReminders = useCallback(async (path = "", options?: RequestInit) => {
     try {
-      const response = await fetch(`${API_BASE_URL}/api/events${path}`, options);
+      const response = await apiFetch(`${API_BASE_URL}/api/events${path}`, options);
       const data = await response.json();
       if (Array.isArray(data.events)) setReminders(data.events);
       else if (!response.ok) window.alert("The reminder could not be saved.");
@@ -418,7 +442,7 @@ function App() {
       setHistoryLoading(true);
       setHistoryError("");
 
-      const response = await fetch(`${HISTORY_URL}?limit=50`);
+      const response = await apiFetch(`${HISTORY_URL}?limit=50`);
 
       if (!response.ok) {
         throw new Error("Unable to load conversation history.");
@@ -470,7 +494,7 @@ function App() {
     try {
       setHistoryError("");
 
-      const response = await fetch(
+      const response = await apiFetch(
         `${HISTORY_URL}/${encodeURIComponent(id)}/messages`
       );
 
@@ -538,7 +562,7 @@ function App() {
       {
         role: "assistant",
         content:
-          "A new conversation is ready, ASHI. What would you like to talk about?",
+          "A new conversation is ready, Commander. What would you like to talk about?",
       },
     ]);
 
@@ -558,7 +582,7 @@ function App() {
     if (!confirmed) return;
 
     try {
-      const response = await fetch(
+      const response = await apiFetch(
         `${HISTORY_URL}/${encodeURIComponent(id)}`,
         { method: "DELETE" }
       );
@@ -800,6 +824,15 @@ function App() {
         setAssistantState("STANDBY");
         if (wakeRef.current) awakeUntilRef.current = Date.now() + FOLLOW_UP_MS;
         if (handsFreeRef.current) scheduleHandsFreeRestart(300);
+        else if (wakeBackendRef.current && followUpRef.current) {
+          // After a spoken request, listen once more without needing "Hey Jarvis".
+          followUpRef.current = false;
+          window.setTimeout(() => {
+            if (wakeBackendRef.current && !recognitionRef.current && !loadingRef.current && Date.now() < awakeUntilRef.current) {
+              startListeningRef.current();
+            }
+          }, 300);
+        }
       },
     });
     return speakerRef.current;
@@ -869,7 +902,7 @@ function App() {
     revealRef.current = reveal;
 
     try {
-      let response = await fetch(`${API_URL}stream`, {
+      let response = await apiFetch(`${API_URL}stream`, {
         signal: controller.signal,
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -882,7 +915,7 @@ function App() {
         try { localStorage.removeItem(STORAGE_KEY); } catch (error) {
           console.warn("Unable to clear saved ID:", error);
         }
-        response = await fetch(`${API_URL}stream`, {
+        response = await apiFetch(`${API_URL}stream`, {
           signal: controller.signal,
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -909,6 +942,19 @@ function App() {
           }
         } else if (payload.type === "meta") {
           setProvider(payload.provider ?? "unknown");
+          setMessages((previous) =>
+            previous.map((item, index) =>
+              index === previous.length - 1 && item.role === "assistant"
+                ? {
+                    ...item,
+                    provider: payload.provider,
+                    sentOnline: payload.sent_online === true,
+                    fallbackReason: payload.fallback_reason,
+                    confirm: payload.status === "confirmation_requested",
+                  }
+                : item
+            )
+          );
         } else if (payload.type === "token" && typeof payload.text === "string") {
           if (!streamedReply) {
             setResponseSpeed((performance.now() - askedAt) / 1000);
@@ -957,6 +1003,7 @@ function App() {
       void loadConversations();
       void updateFacts();
       void updateReminders();
+      setDataVersion((value) => value + 1);
       speaker.end();
     } catch (error) {
       if (isStale()) return; // stopped on purpose
@@ -1028,11 +1075,21 @@ function App() {
       const result = parseWake(heard, Date.now() < awakeUntilRef.current);
       if (result.kind === "send") {
         awakeUntilRef.current = 0;
+        followUpRef.current = true;
         sendMessageRef.current(result.text);
         return;
       }
       if (result.kind === "awake") awakeUntilRef.current = Date.now() + FOLLOW_UP_MS;
-      setInterimTranscript(result.kind === "awake" ? "Yes, ASHI?" : "");
+      setInterimTranscript(result.kind === "awake" ? "Yes, Commander?" : "");
+      if (wakeBackendRef.current && !handsFreeRef.current) {
+        // Ambient talk is ignored; only a bare name keeps the microphone open.
+        if (result.kind === "awake") {
+          window.setTimeout(() => {
+            if (!recognitionRef.current && !loadingRef.current) startListeningRef.current();
+          }, 200);
+        }
+        return;
+      }
       scheduleHandsFreeRestart(200);
     };
 
@@ -1087,8 +1144,7 @@ function App() {
         manualStopRef.current = true;
         handsFreeRef.current = false;
         setHandsFree(false);
-        wakeRef.current = false;
-        setWakeMode(false);
+        disableWake();
       }
     };
 
@@ -1141,8 +1197,10 @@ function App() {
     handsFreeRef.current = false;
     assistantSpeakingRef.current = false;
     setHandsFree(false);
-    wakeRef.current = false;
-    setWakeMode(false);
+    if (!wakeBackendRef.current) {
+      wakeRef.current = false;
+      setWakeMode(false);
+    }
 
     cancelResponse();
     if (silenceTimerRef.current !== null) window.clearTimeout(silenceTimerRef.current);
@@ -1175,8 +1233,10 @@ function App() {
         void startListening();
       }
     } else {
-      wakeRef.current = false;
-      setWakeMode(false);
+      if (!wakeBackendRef.current) {
+        wakeRef.current = false;
+        setWakeMode(false);
+      }
       manualStopRef.current = true;
       assistantSpeakingRef.current = false;
       cancelResponse();
@@ -1197,7 +1257,77 @@ function App() {
   useEffect(() => {
     sendMessageRef.current = (text) => void sendMessage(text);
     startListeningRef.current = startListening;
+    onWakeRef.current = () => {
+      if (!wakeRef.current) return;
+      awakeUntilRef.current = Date.now() + WAKE_WINDOW_MS;
+      if (recognitionRef.current) return; // already listening
+      playChime();
+      clearRestartTimer();
+      manualStopRef.current = false;
+      startListening(); // also stops any answer that is being spoken
+      setInterimTranscript("Yes, Commander?");
+      addActivity("Wake word heard", "green");
+    };
+    fallbackWakeRef.current = (reason) => {
+      wakeBackendRef.current = false;
+      setWakeBackend(false);
+      setNotice(`${reason} Listening for the name in speech instead.`);
+      if (!handsFreeRef.current) toggleHandsFree();
+      wakeRef.current = true;
+      setWakeMode(true);
+    };
   });
+
+  // Wait for "Hey Jarvis" from the backend (a long request that returns when it is heard).
+  useEffect(() => {
+    if (!wakeBackend) return;
+    let stopped = false;
+    const controller = new AbortController();
+    void (async () => {
+      let since = wakeSeqRef.current;
+      while (!stopped) {
+        try {
+          const response = await apiFetch(`/api/wake/wait?since=${since}&timeout=20`, { signal: controller.signal });
+          if (!response.ok) throw new Error(String(response.status));
+          const data = await response.json();
+          since = data.seq ?? since;
+          wakeSeqRef.current = since;
+          if (data.woke) onWakeRef.current();
+          else if (data.running === false) {
+            if (!stopped) fallbackWakeRef.current("The offline wake word stopped.");
+            return;
+          }
+        } catch {
+          if (stopped) return;
+          await new Promise((resolve) => window.setTimeout(resolve, 1500));
+        }
+      }
+    })();
+    return () => {
+      stopped = true;
+      controller.abort();
+    };
+  }, [wakeBackend]);
+
+  // If the backend was already listening (page reloaded), pick that up.
+  useEffect(() => {
+    void (async () => {
+      try {
+        const response = await apiFetch("/api/wake/status");
+        if (!response.ok) return;
+        const info = await response.json();
+        if (info.running && info.listening && !wakeRef.current) {
+          wakeRef.current = true;
+          setWakeMode(true);
+          wakeBackendRef.current = true;
+          wakeSeqRef.current = info.seq ?? 0;
+          setWakeBackend(true);
+        }
+      } catch {
+        /* the backend may not be up yet */
+      }
+    })();
+  }, []);
 
   // Press Escape to silence A.E.G.I.S.
   useEffect(() => {
@@ -1214,15 +1344,84 @@ function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, [cancelResponse]);
 
-  const toggleWakeWord = () => {
-    const next = !wakeRef.current;
-    wakeRef.current = next;
-    setWakeMode(next);
+  const playChime = () => {
+    if (speakerRef.current?.muted) return;
+    try {
+      const context = new AudioContext();
+      const tone = context.createOscillator();
+      const gain = context.createGain();
+      const now = context.currentTime;
+      tone.frequency.setValueAtTime(660, now);
+      tone.frequency.linearRampToValueAtTime(990, now + 0.12);
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.exponentialRampToValueAtTime(0.12, now + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.18);
+      tone.connect(gain).connect(context.destination);
+      tone.start();
+      tone.stop(now + 0.2);
+      window.setTimeout(() => void context.close(), 400);
+    } catch {
+      /* the chime is optional */
+    }
+  };
+
+  const setBackendWake = (enabled: boolean) =>
+    apiFetch("/api/wake/enable", { method: "POST", headers: JSON_HEADERS, body: JSON.stringify({ enabled }) });
+
+  // Turns the wake word off completely (also closes the backend microphone).
+  const disableWake = () => {
+    wakeRef.current = false;
+    setWakeMode(false);
     awakeUntilRef.current = 0;
-    // The wake word needs continuous listening.
-    if (next !== handsFreeRef.current) toggleHandsFree();
-    wakeRef.current = next;
-    setWakeMode(next);
+    if (wakeBackendRef.current) {
+      wakeBackendRef.current = false;
+      setWakeBackend(false);
+      void setBackendWake(false).catch(() => undefined);
+    }
+  };
+
+  // Starts the offline detector and waits until its microphone is open.
+  // The first start can take a while because the small model is downloaded once.
+  const startBackendWake = async (): Promise<{ ok: boolean; seq: number; phrase: string; reason: string }> => {
+    try {
+      const first = await setBackendWake(true);
+      if (!first.ok) return { ok: false, seq: 0, phrase: "", reason: "The wake word service is not available." };
+      let info = await first.json();
+      for (let attempt = 0; attempt < 90 && !info.error && !info.listening; attempt++) {
+        await new Promise((resolve) => window.setTimeout(resolve, 1000));
+        info = await (await apiFetch("/api/wake/status")).json();
+      }
+      if (info.listening && !info.error) return { ok: true, seq: info.seq ?? 0, phrase: info.phrase || "Hey Jarvis", reason: "" };
+      void setBackendWake(false).catch(() => undefined);
+      return { ok: false, seq: 0, phrase: "", reason: info.error || "The offline wake word did not start." };
+    } catch {
+      return { ok: false, seq: 0, phrase: "", reason: "Could not reach the wake word service." };
+    }
+  };
+
+  const toggleWakeWord = async () => {
+    if (wakeRef.current) {
+      const usedBackend = wakeBackendRef.current;
+      disableWake();
+      if (!usedBackend && handsFreeRef.current) toggleHandsFree(); // the speech-name fallback used hands-free
+      setNotice("");
+      return;
+    }
+    awakeUntilRef.current = 0;
+    setNotice("Starting the offline wake word...");
+    const result = await startBackendWake();
+    if (result.ok) {
+      wakeRef.current = true;
+      setWakeMode(true);
+      wakeBackendRef.current = true;
+      wakeSeqRef.current = result.seq;
+      setWakeBackend(true);
+      setNotice(`Say “${result.phrase}” to wake me.`);
+      addActivity("Offline wake word on", "green");
+      return;
+    }
+    // Fall back to spotting the name in the speech transcript.
+    fallbackWakeRef.current(result.reason);
   };
 
   // ------------------------------------------
@@ -1277,7 +1476,7 @@ function App() {
         <strong>{clock.toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit" })}</strong>
       </div>
       <div>
-        <h1>{greeting}, ASHI.</h1>
+        <h1>{greeting}, Commander.</h1>
         <p>How can I assist you today?</p>
       </div>
     </header>
@@ -1285,6 +1484,7 @@ function App() {
 
   const tray = (
     <div className="tray">
+      <span className={`chip ${mode === "local" ? "local" : "cloud"}`} title={mode === "local" ? "Everything stays on this computer" : "Questions may be sent to Claude (Anthropic); each answer says where it was made"}>{mode === "local" ? "Local only" : "Cloud AI on"}</span>
       <span className={online ? "" : "dim"} title={online ? "Network connected" : "No network"}><Icon name="wifi" /></span>
       <button type="button" onClick={toggleMute} title={muted ? "Voice is off" : "Voice is on"} aria-label={muted ? "Turn voice on" : "Turn voice off"}>
         <Icon name={muted ? "muted" : "sound"} />
@@ -1395,7 +1595,7 @@ function App() {
         <h3><Icon name="brain" /> AI Intelligence</h3>
         <button type="button" className="pill" onClick={nextMode}>Switch Model →</button>
       </div>
-      <strong>{mode !== "local" && status?.gemini.configured ? status.gemini.model : status?.ollama.model ?? "Not connected"}</strong>
+      <strong>{mode !== "local" && status?.claude.configured ? status.claude.model : status?.ollama.model ?? "Not connected"}</strong>
       <span className={`live ${backendUp ? "" : "off"}`}>{backendUp ? `Active · ${mode} mode` : "Backend offline"}</span>
       <p><Icon name="bolt" /> Response Speed <b>{responseSpeed === null ? "—" : `~ ${responseSpeed.toFixed(1)}s`}</b></p>
       <div className="brain-art" aria-hidden="true"><Icon name="brain" /></div>
@@ -1405,7 +1605,7 @@ function App() {
   const toggles = (
     <div className="button-row">
       <button type="button" className={handsFree ? "on" : ""} onClick={toggleHandsFree}>Hands-free {handsFree ? "on" : "off"}</button>
-      <button type="button" className={wakeMode ? "on" : ""} onClick={toggleWakeWord}>Wake word {wakeMode ? "on" : "off"}</button>
+      <button type="button" className={wakeMode ? "on" : ""} onClick={() => void toggleWakeWord()}>Wake word {wakeMode ? "on" : "off"}</button>
       <button type="button" className={webSearch ? "on" : ""} onClick={() => setWebSearch((v) => !v)}>Web search {webSearch ? "auto" : "off"}</button>
       <button type="button" className={muted ? "" : "on"} onClick={toggleMute}>Voice {muted ? "off" : "on"}</button>
     </div>
@@ -1450,7 +1650,7 @@ function App() {
     ["code", "Open VS Code", () => ask("Open VS Code")],
     ["globe", "Web Search", () => { setWebSearch(true); setMessage("Search the web for "); commandRef.current?.focus(); }],
     ["calc", "Calculator", () => ask("Open calculator")],
-    ["notes", "Notes", () => setView("memory")],
+    ["notes", "Tasks & Notes", () => setView("tasks")],
     ["pencil", "Notepad", () => ask("Open notepad")],
     ["apps", "More Apps", () => setView("apps")],
   ];
@@ -1541,6 +1741,18 @@ function App() {
                       <div key={index} className={`bubble ${item.role}`}>
                         <small>{item.role === "assistant" ? "A.E.G.I.S." : "YOU"}</small>
                         <p>{item.content || "Thinking..."}</p>
+                        {item.role === "assistant" && item.provider && item.content && (
+                          <span className={`privacy ${item.sentOnline ? "online" : "local"}`}>
+                            {item.sentOnline ? "Sent to Claude (online)" : "Answered on this PC"}
+                            {item.fallbackReason ? ` · ${item.fallbackReason}` : ""}
+                          </span>
+                        )}
+                        {item.confirm && index === messages.length - 1 && !loading && (
+                          <div className="confirm-row">
+                            <button type="button" onClick={() => void sendMessage("yes")}>Yes, do it</button>
+                            <button type="button" onClick={() => void sendMessage("no")}>No, cancel</button>
+                          </div>
+                        )}
                         {item.sources && item.sources.length > 0 && (
                           <div className="sources">
                             {item.sources.map((source) => (
@@ -1555,7 +1767,7 @@ function App() {
                     ))}
                     <div ref={messagesEndRef} />
                   </div>
-                  <small className="muted">{provider.toUpperCase()} · {conversationId ? "Conversation saved" : "New conversation"}</small>
+                  <small className="muted">{PROVIDER_LABELS[provider] ?? provider} · {conversationId?.startsWith("temp-") ? "History is off (not saved)" : conversationId ? "Conversation saved" : "New conversation"}</small>
                 </div>
               </div>
             )}
@@ -1566,7 +1778,7 @@ function App() {
                 <p>{interimTranscript || stateText[assistantState]}</p>
                 {micBlock}
                 {toggles}
-                <p className="muted">With the wake word on, say “Aegis” and then your request. Press Esc to stop an answer.</p>
+                <p className="muted">With the wake word on, say “{wakeBackend ? "Hey Jarvis" : "Aegis"}” and then your request. Press Esc to stop an answer.</p>
               </div>
             )}
 
@@ -1654,13 +1866,18 @@ function App() {
             )}
 
             {view === "settings" && (
+              <div className="stack">
               <div className="panel page">
                 <h3>Settings</h3>
                 {modePicker}
                 {toggles}
-                <p className="muted">Gemini key and model names are set in the .env file. Restart the backend after changing them.</p>
+                <p className="muted">The Claude key and model names are set in the .env file. Restart the backend after changing them.</p>
+              </div>
+              <SecurityPanel user={user} onSignOut={onSignOut} onHistoryCleared={() => { startNewConversation(); void loadConversations(); }} />
               </div>
             )}
+
+            {view === "tasks" && <TasksNotes refreshKey={dataVersion} />}
           </div>
           {command}
         </section>
