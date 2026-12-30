@@ -1,78 +1,87 @@
 import asyncio
+import secrets
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI
-from fastapi.middleware.cors import CORSMiddleware
+from fastapi import Depends, FastAPI, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from app.api.auth import router as auth_router
-from app.api.automation import router as automation_router
-from app.api.chat import router as chat_router
-from app.api.deps import require_user
-from app.api.events import router as events_router
-from app.api.insights import router as insights_router
-from app.api.memory import router as memory_router
-from app.api.notes import router as notes_router
-from app.api.sync import router as sync_router
-from app.api.system import router as system_router
-from app.api.tasks import router as tasks_router
-from app.api.wake import router as wake_router
-from app.core.config import settings
-from app.database.memory import initialize_database
-from app.services.http import close_client
-from app.services.local_ai import warm_up_local_model
-from app.services.wake_word import wake_service
+from . import mobile
+from .api import activation, automation, chat, history, notes, pairing, settings, system, tasks, voice
+from .services import pairing as phones
+from .core.config import config
+from .core.security import allowed_origin, api_token, require_token
+from .database.database import init_db
+from .services import reminders
+from .services.text_to_speech import speaker
+from .websocket.manager import hub
 
 
 @asynccontextmanager
-async def lifespan(app: FastAPI):
-    initialize_database()
-    warm_up = asyncio.create_task(warm_up_local_model())
+async def lifespan(_: FastAPI):
+    init_db()
+    api_token()
+    hub.loop = asyncio.get_running_loop()
+    speaker.start()
+    job = asyncio.create_task(reminders.loop())
+    if phones.any_paired():
+        mobile.start()
     yield
-    warm_up.cancel()
-    wake_service.stop()
-    await close_client()
+    job.cancel()
+    await mobile.stop()
 
 
-app = FastAPI(
-    title=settings.app_name,
-    description="Hybrid AI-powered personal assistant",
-    version=settings.app_version,
-    lifespan=lifespan,
-)
+app = FastAPI(title="A.E.G.I.S.", version="1.0.0", lifespan=lifespan)
+# Rejects DNS-rebinding attacks: only localhost host names are served.
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "testserver"])
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-    ],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-app.include_router(auth_router)
-app.include_router(chat_router)
-app.include_router(events_router, dependencies=[Depends(require_user)])
-app.include_router(memory_router, dependencies=[Depends(require_user)])
-app.include_router(automation_router)
-app.include_router(system_router)
-app.include_router(tasks_router)
-app.include_router(notes_router)
-app.include_router(sync_router)
-app.include_router(insights_router)
-app.include_router(wake_router)
+for module in (pairing, chat, voice, activation, automation, notes, tasks, history, system, settings):
+    app.include_router(module.router, prefix="/api", dependencies=[Depends(require_token)])
 
 
-@app.get("/")
-async def root():
-    return {
-        "name": settings.app_name,
-        "message": "A.E.G.I.S. backend is online.",
-        "status": "ready",
-    }
+@app.exception_handler(Exception)
+async def unexpected(_: Request, __: Exception):
+    return JSONResponse({"detail": "Internal error. See the server log."}, status_code=500)
 
 
 @app.get("/health")
-async def health_check():
-    return {"status": "healthy", "system": settings.app_name}
+def health():
+    return {"status": "ok", "app": "aegis"}
+
+
+@app.websocket("/ws")
+async def websocket(ws: WebSocket):
+    if not allowed_origin(ws.headers.get("origin")):
+        await ws.close(code=1008)
+        return
+    await ws.accept()
+    try:  # the token is the first message, so it never appears in URLs or logs
+        first = await asyncio.wait_for(ws.receive_text(), 5)
+        if not secrets.compare_digest(first.encode(), api_token().encode()):
+            await ws.close(code=1008)
+            return
+        await hub.connect(ws)
+        while True:
+            await ws.receive_text()
+    except (WebSocketDisconnect, asyncio.TimeoutError):
+        pass
+    finally:
+        hub.clients.discard(ws)
+
+
+def _index() -> str:
+    path = config.frontend_dist / "index.html"
+    if not path.is_file():
+        return "<h1>A.E.G.I.S.</h1><p>Build the dashboard first: cd frontend; npm install; npm run build</p>"
+    meta = f'<meta name="aegis-token" content="{api_token()}">'
+    return path.read_text(encoding="utf-8").replace("</head>", meta + "</head>")
+
+
+@app.get("/", response_class=HTMLResponse, include_in_schema=False)
+def dashboard():
+    return HTMLResponse(_index(), headers={"Cache-Control": "no-store", "X-Frame-Options": "DENY"})
+
+
+if config.frontend_dist.is_dir():
+    app.mount("/", StaticFiles(directory=config.frontend_dist), name="static")

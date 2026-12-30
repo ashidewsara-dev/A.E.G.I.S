@@ -1,61 +1,181 @@
-# A.E.G.I.S. Architecture
+# Architecture and design
 
-## Implemented desktop MVP
+## Dependencies
+FastAPI, Uvicorn, Pydantic, SQLAlchemy, SQLite, httpx, psutil, NumPy, sounddevice, faster-whisper, Windows SAPI (pywin32);
+React, TypeScript, Vite, Framer Motion, Lucide. SciPy is not needed: the detector uses only NumPy.
 
-```text
-React + TypeScript (Vite)
-        |
-        | HTTP / JSON
-        v
-FastAPI backend
-  |       |        |
-  |       |        +--> allow-listed desktop automation
-  |       |
-  |       +--> SQLite conversation history
-  |
-  +--> AI orchestrator
-          |-- Online: Gemini Interactions API
-          +-- Local: Ollama / Qwen 2.5 3B
+## System
+```mermaid
+flowchart LR
+  subgraph Laptop
+    Login[Windows login] --> Agent[Background agent: clap detector]
+    Agent -- starts --> API
+    Agent -- "HTTP + token (127.0.0.1)" --> API[FastAPI]
+    Agent -- opens/focuses --> UI[React dashboard]
+    UI <-- "REST + WebSocket" --> API
+    API --> Orch[Orchestrator]
+    Orch --> Intent[Intent rules]
+    Orch --> Auto[Allow-listed actions]
+    Orch --> DB[(SQLite)]
+    API --> Voice[faster-whisper / SAPI]
+    Orch --> Ollama
+  end
+  Orch -- text only --> OpenAI[(OpenAI API)]
 ```
 
-## Provider routing
+## Double-clap activation
+```mermaid
+sequenceDiagram
+  participant M as Microphone
+  participant A as Agent
+  participant S as Server
+  participant D as Dashboard
+  M->>A: 20 ms audio blocks (memory only)
+  A->>A: onset, short decay, broadband, gap 0.15-0.8 s, no third bang
+  A->>S: POST /api/activation/trigger
+  S->>S: refuse if disabled or busy
+  S->>M: record command until silence
+  S-->>A: open
+  A->>D: open or bring to front
+  S-->>D: LISTENING, PROCESSING, THINKING, SPEAKING, STANDBY
+```
+A lock on port 8766 prevents duplicate agents. A failed microphone is retried every 3 seconds.
 
-- `local`: call Ollama only.
-- `online`: call Gemini only and surface errors if unavailable.
-- `hybrid`: try Gemini first; fall back to Ollama when Gemini is not configured or fails.
+## AI orchestration
+```mermaid
+flowchart TD
+  T[Text] --> I{Intent rule?}
+  I -- yes --> F[Python function or approved action]
+  I -- no --> M{Mode}
+  M -- online --> O[OpenAI]
+  M -- local --> L[Ollama]
+  M -- hybrid --> O
+  O -- "network, timeout, 429, 5xx, no key (before any text)" --> L
+```
+A rejected key or unknown model is reported, not hidden by fallback. If no rule matches a command-like sentence, OpenAI may name one action from a fixed list (`ai_intent.py`).
+The name and arguments are validated, and sending, deleting and locking still need the user's confirmation.
+In Local mode this step is skipped.
+Replies stream, and each finished sentence is spoken while the rest is still being generated.
 
-The local SQLite database is the application's conversation source of truth. Recent messages are sent as structured Interactions API steps to Gemini with `store=false`; A.E.G.I.S. does not rely on Gemini's server-side conversation storage.
+## Database
+```mermaid
+erDiagram
+  users ||--o{ devices : has
+  users ||--o{ conversations : owns
+  conversations ||--o{ messages : contains
+  users ||--o{ tasks : owns
+  users ||--o{ notes : owns
+  users ||--o{ preferences : has
+  users ||--o{ action_logs : has
+  devices ||--o{ action_logs : records
+  users { int user_id PK
+          string email UK
+          string password_hash "nullable"
+          datetime created_at }
+  devices { int device_id PK
+            int user_id FK
+            string device_type
+            datetime last_seen }
+  conversations { int conversation_id PK
+                  int user_id FK
+                  string title
+                  datetime created_at }
+  messages { int message_id PK
+             int conversation_id FK
+             string role
+             text content
+             string provider
+             datetime created_at }
+  tasks { int task_id PK
+          int user_id FK
+          string title
+          datetime due_at
+          string status
+          string priority
+          datetime reminded_at
+          datetime updated_at }
+  notes { int note_id PK
+          int user_id FK
+          string title
+          text content
+          string category
+          datetime created_at
+          datetime updated_at }
+  preferences { int preference_id PK
+                int user_id FK
+                string key
+                text value }
+  action_logs { int log_id PK
+                int user_id FK
+                int device_id FK
+                string action_name
+                string status
+                datetime created_at }
+  activation_settings { int setting_id PK
+                        float sensitivity
+                        float minimum_interval
+                        float maximum_interval
+                        bool enabled
+                        bool noise_filter
+                        string microphone_device }
+```
+Migrations: versioned SQL in `database.py`, tracked with `PRAGMA user_version`.
 
-## Voice path in the current MVP
-
-```text
-Browser microphone -> browser SpeechRecognition -> FastAPI -> Gemini or Qwen
-                                                        |
-Browser SpeechSynthesis <- assistant text response <---+
+## Main classes
+```mermaid
+classDiagram
+  Assistant --> Orchestrator
+  Assistant --> Speaker
+  Assistant --> WhisperSTT
+  Assistant --> Hub
+  Orchestrator --> Context
+  Orchestrator --> Pending
+  Orchestrator --> Intent
+  DoubleClapDetector --> ClapConfig
 ```
 
-The browser recognition service is not guaranteed to be offline and its accuracy varies by browser, language, microphone, and network. Browser TTS voice selection is best-effort.
+## API
+All `/api` routes need the `X-Aegis-Token` header. Interactive docs: http://127.0.0.1:8765/docs
 
-## Planned real-time voice path
+| Method and path | Purpose |
+|---|---|
+| GET /health | Liveness (public) |
+| WS /ws | Events; first message is the token |
+| POST /api/chat, /chat/confirm, /chat/new | Text, confirmations, new conversation |
+| POST /api/voice/listen, /voice/stop; GET /voice/devices | Voice control |
+| GET, PUT /api/activation/settings | Clap settings |
+| POST /api/activation/heartbeat, /test, /trigger | Agent communication |
+| GET /api/automation; POST /automation/run | Allow-list, log, run |
+| GET, POST /api/notes; PUT, DELETE /notes/{id} | Notes |
+| GET, POST /api/tasks; PUT, DELETE /tasks/{id} | Tasks |
+| GET, DELETE /api/history; GET, DELETE /history/{id} | History |
+| GET /api/system/status | Monitoring and provider health |
+| GET /api/system/processes | Closable apps by memory |
+| GET, PUT /api/settings | Preferences |
 
-```text
-Browser / Android microphone
-       | audio stream
-       v
-Gemini Live API session <--> A.E.G.I.S. tool and memory gateway
-       |
-       +--> audio response stream -> device audio output
-```
+Deletions require `?confirm=true`.
 
-Gemini Live is not wired into this MVP yet. A production client-to-server Live API integration should use short-lived/ephemeral credentials where supported rather than exposing the permanent API key in the browser.
+## Frontend
+`context` holds live state from the WebSocket, `services` does HTTP and WebSocket, `pages` has one file per sidebar item,
+`components` has Hologram, Chat, Sidebar, StatusIndicator and ClapSettings.
 
-## Planned Android architecture
+## Hardware limits (i5/i7 U-series, UHD 620, 16 GB)
+- Local models run on the CPU. Expect seconds, not instant replies; start with a 1.5B model and measure with `scripts/benchmark_ollama.py`.
+- Whisper `base.en` int8 is the default; use `tiny.en` if recognition is slow.
+- The hologram is a 2D canvas capped at 30 fps and paused when hidden.
 
-Android app (Kotlin + Jetpack Compose) will communicate with the same backend through authenticated API endpoints. Android is not included as a working application in this package yet.
+## Future Android
+Business logic is in the backend. Android would need real user authentication, HTTPS and network exposure; none is in this version.
 
-## Security boundaries
-
-- API keys stay in the backend `.env`.
-- AI text is never passed to a shell.
-- Desktop automation is a separate API with a fixed app allow-list and URL scheme validation.
-- Any future file modification, message sending, account action, or destructive operation must require explicit confirmation and be logged.
+## Roadmap
+| Phase | Code | Verified on Windows hardware |
+|---|---|---|
+| 1 Foundation | written, tested | pending |
+| 2 AI | written, tested with mocked providers | pending (real OpenAI and Ollama) |
+| 3 Double clap, startup | written, detector tested with synthetic audio | pending |
+| 4 Voice | written | pending |
+| 5 Automation | written, validation tested | pending |
+| 6 Notes, tasks, history | written, tested | pending |
+| 7 Interface | written, checked in Chrome | pending |
+| 8 Integration, performance | partial | pending |
+| 9 Documentation | draft | add real results and screenshots |

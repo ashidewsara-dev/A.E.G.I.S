@@ -1,73 +1,38 @@
-from __future__ import annotations
-
 from datetime import datetime
 from typing import Literal
+from fastapi import APIRouter, HTTPException
+from ..database.models import Task
+from ..database.repositories import repo
+from ..database.schemas import TaskIn, TaskOut
 
-from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field
-
-from app.api.deps import require_user
-from app.database import records
-
-router = APIRouter(prefix="/api/tasks", tags=["Tasks"])
-FORMAT = "%Y-%m-%dT%H:%M"
+router = APIRouter(prefix="/tasks", tags=["tasks"])
 
 
-class TaskIn(BaseModel):
-    title: str = Field(min_length=1, max_length=200)
-    due_at: datetime | None = None
+@router.get("", response_model=list[TaskOut])
+def search(view: Literal["all", "pending", "completed", "overdue"] = "all", q: str = ""):
+    return repo.tasks(view, q)
 
 
-class TaskPatch(BaseModel):
-    title: str | None = Field(default=None, min_length=1, max_length=200)
-    due_at: datetime | None = None
-    clear_due: bool = False
-    status: Literal["open", "done"] | None = None
+@router.post("", response_model=TaskOut, status_code=201)
+def create(body: TaskIn):
+    return repo.create(Task, **body.model_dump())
 
 
-def _all(user_id: int):
-    return {"tasks": records.list_tasks(user_id)}
+@router.put("/{task_id}", response_model=TaskOut)
+def update(task_id: int, body: TaskIn, base: datetime | None = None):
+    current = repo.get(Task, task_id)
+    if base and current and current.updated_at != base:
+        raise HTTPException(409, "This was changed on another device. Refresh and try again.")
+    row = repo.update(Task, task_id, **body.model_dump())
+    if not row:
+        raise HTTPException(404, "Task not found")
+    return row
 
 
-@router.get("")
-async def get_tasks(user: dict = Depends(require_user)):
-    return _all(user["id"])
-
-
-@router.post("")
-async def create_task(body: TaskIn, user: dict = Depends(require_user)):
-    try:
-        records.add_task(user["id"], body.title, body.due_at.strftime(FORMAT) if body.due_at else None)
-    except ValueError as error:
-        raise HTTPException(status_code=400, detail=str(error)) from error
-    records.log_action(user["id"], "task_create", "success", device_id=user.get("device_id"))
-    return _all(user["id"])
-
-
-@router.patch("/{task_id}")
-async def change_task(task_id: str, body: TaskPatch, user: dict = Depends(require_user)):
-    fields: dict = {}
-    if body.title is not None:
-        fields["title"] = body.title
-    if body.status is not None:
-        fields["status"] = body.status
-    if body.clear_due:
-        fields["due_at"] = None
-    elif body.due_at is not None:
-        fields["due_at"] = body.due_at.strftime(FORMAT)
-    try:
-        task = records.update_task(user["id"], task_id, **fields)
-    except ValueError as error:
-        raise HTTPException(status_code=400, detail=str(error)) from error
-    if task is None:
-        raise HTTPException(status_code=404, detail="Task not found.")
-    records.log_action(user["id"], "task_update", "success", device_id=user.get("device_id"))
-    return _all(user["id"])
-
-
-@router.delete("/{task_id}")
-async def remove_task(task_id: str, user: dict = Depends(require_user)):
-    if not records.delete_task(user["id"], task_id):
-        raise HTTPException(status_code=404, detail="Task not found.")
-    records.log_action(user["id"], "task_delete", "success", device_id=user.get("device_id"))
-    return _all(user["id"])
+@router.delete("/{task_id}", status_code=204)
+def delete(task_id: int, confirm: bool = False):
+    if not confirm:
+        raise HTTPException(409, "Deletion requires confirm=true")
+    if not repo.remove(Task, task_id):
+        raise HTTPException(404, "Task not found")
+    repo.log_action("delete_task", "success")

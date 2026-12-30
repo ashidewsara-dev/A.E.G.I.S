@@ -1,143 +1,76 @@
-"""Local Qwen provider through the Ollama HTTP API."""
-
-from __future__ import annotations
-
+"""Ollama provider."""
 import json
-from typing import Any, AsyncIterator
-
+import shutil
 import httpx
+from ..core.config import config
+from .base_ai import ProviderError
 
-from app.core.config import settings
-from app.core.context import context_text
-from app.services.http import get_client
-
-
-LOCAL_SYSTEM_PROMPT = (
-    "You are A.E.G.I.S., a helpful personal AI assistant. "
-    "Be friendly, accurate, and concise. Use previous conversation "
-    "messages when relevant. Never claim to have performed a computer "
-    "action unless an approved A.E.G.I.S. automation tool confirms it. "
-    "Your answers are spoken aloud: start with a short sentence, use plain "
-    "text, and answer in at most three sentences unless asked for detail."
-)
+name = "ollama"
+transport: httpx.AsyncBaseTransport | None = None
 
 
-def _build_messages(
-    message: str,
-    history: list[dict[str, Any]] | None,
-    context: str | None = None,
-) -> list[dict[str, str]]:
-    extra = context if context is not None else context_text()
-    messages = [{"role": "system", "content": LOCAL_SYSTEM_PROMPT + extra}]
-    if history:
-        for item in history[-settings.chat_history_messages :]:
-            role = item.get("role")
-            content = str(item.get("content", "")).strip()
-            if role in ("user", "assistant") and content:
-                messages.append({
-                    "role": role,
-                    "content": content[-settings.chat_history_chars_per_message :],
-                })
-    messages.append({"role": "user", "content": message.strip()})
-    return messages
+def _client(timeout: float) -> httpx.AsyncClient:
+    # trust_env=False: never send local requests through a system proxy
+    return httpx.AsyncClient(base_url=config.ollama_url, transport=transport, trust_env=False,
+                             timeout=httpx.Timeout(timeout, connect=3))
 
 
-def _options() -> dict[str, Any]:
-    return {
-        "temperature": 0.6,
-        "num_ctx": settings.ollama_num_ctx,
-        "num_predict": settings.ollama_num_predict,
-    }
-
-
-async def warm_up_local_model() -> None:
-    """Load Qwen at startup so the first question does not pay the loading time."""
-    payload = {
-        "model": settings.ollama_model,
-        "messages": [
-            {"role": "system", "content": LOCAL_SYSTEM_PROMPT},
-            {"role": "user", "content": "hi"},
-        ],
-        "stream": False,
-        "keep_alive": settings.ollama_keep_alive,
-        "options": {**_options(), "num_predict": 1},
-    }
+async def models() -> list[str] | None:
+    """None means Ollama is not running."""
     try:
-        response = await get_client().post(
-            f"{settings.ollama_base_url}/api/chat",
-            json=payload,
-            timeout=settings.ollama_timeout_seconds,
-        )
-        response.raise_for_status()
-        print("Local model is loaded and ready.")
-    except httpx.HTTPError as error:
-        print(f"Local model warm-up skipped: {error!r}")
-
-
-async def generate_local_response_stream(
-    message: str,
-    history: list[dict[str, Any]] | None = None,
-    context: str | None = None,
-) -> AsyncIterator[str]:
-    """Yield Qwen text chunks as Ollama produces them."""
-    payload = {
-        "model": settings.ollama_model,
-        "messages": _build_messages(message, history, context),
-        "stream": True,
-        "keep_alive": settings.ollama_keep_alive,
-        "options": _options(),
-    }
-    timeout = httpx.Timeout(settings.ollama_timeout_seconds, connect=10.0)
-    received_text = False
-    try:
-        async with get_client().stream(
-            "POST", f"{settings.ollama_base_url}/api/chat", json=payload,
-            timeout=timeout,
-        ) as response:
+        async with _client(4) as client:
+            response = await client.get("/api/tags")
             response.raise_for_status()
+            return [m["name"] for m in response.json().get("models", [])]
+    except (httpx.HTTPError, ValueError, KeyError):
+        return None
+
+
+def pick(installed: list[str], wanted: str) -> str | None:
+    if not wanted:
+        return installed[0] if installed else None
+    if wanted in installed:
+        return wanted
+    return f"{wanted}:latest" if f"{wanted}:latest" in installed else None
+
+
+async def stream(messages: list[dict], model: str):
+    installed = await models()
+    if installed is None:
+        raise ProviderError("Ollama is not running. Start Ollama and try again."
+                            if shutil.which("ollama") else "Ollama is not installed or not running.")
+    chosen = pick(installed, model)
+    if not chosen:
+        raise ProviderError(f"Local model '{model or 'any'}' is not installed. Use: ollama pull qwen2.5:1.5b")
+    body = {"model": chosen, "messages": messages, "stream": True, "keep_alive": "30m",
+            "options": {"num_ctx": 4096, "num_predict": 400}}
+    try:
+        # CPU inference: allow a slow first load
+        async with _client(180) as client, client.stream("POST", "/api/chat", json=body) as response:
+            if response.status_code != 200:
+                raise ProviderError(f"Ollama returned error {response.status_code}.")
+            done = False
             async for line in response.aiter_lines():
-                if not line:
+                if not line.strip():
                     continue
-                try:
-                    item = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if item.get("error"):
-                    raise RuntimeError(str(item["error"]))
-                content = item.get("message", {}).get("content", "")
-                if isinstance(content, str) and content:
-                    received_text = True
-                    yield content
-                if item.get("done"):
-                    break
-    except httpx.ConnectError as exc:
-        raise RuntimeError(
-            "Cannot connect to Ollama. Start the Ollama application and try again."
-        ) from exc
-    except httpx.TimeoutException as exc:
-        raise RuntimeError(
-            "The local AI took too long to respond. Try a shorter question."
-        ) from exc
-    except httpx.HTTPStatusError as exc:
-        raise RuntimeError(
-            f"Ollama returned HTTP {exc.response.status_code}. Check the local model."
-        ) from exc
-    except httpx.RequestError as exc:
-        raise RuntimeError("A network error occurred while contacting Ollama.") from exc
-
-    if not received_text:
-        raise RuntimeError("Ollama returned an empty response.")
+                chunk = json.loads(line)
+                if chunk.get("error"):
+                    raise ProviderError("The local model failed to answer.")
+                if text := chunk.get("message", {}).get("content"):
+                    yield text
+                done = done or chunk.get("done", False)
+            if not done:
+                raise ProviderError("The local response was cut off.")
+    except httpx.TimeoutException:
+        raise ProviderError("The local model took too long. Try a smaller model.")
+    except (httpx.HTTPError, ValueError):
+        raise ProviderError("The connection to Ollama failed.")
 
 
-async def generate_local_response(
-    message: str,
-    history: list[dict[str, Any]] | None = None,
-    context: str | None = None,
-) -> str:
-    chunks: list[str] = []
-    async for chunk in generate_local_response_stream(message, history, context):
-        chunks.append(chunk)
-    answer = "".join(chunks).strip()
-    if not answer:
-        raise RuntimeError("Ollama returned an empty response.")
-    return answer
+async def status(model: str) -> dict:
+    installed = await models()
+    if installed is None:
+        return {"ok": False, "installed": bool(shutil.which("ollama")), "models": [], "message": "Not running"}
+    chosen = pick(installed, model)
+    return {"ok": bool(chosen), "installed": True, "models": installed, "selected": chosen,
+            "message": "Ready" if chosen else "Selected model not installed"}
