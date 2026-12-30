@@ -1,59 +1,37 @@
-from __future__ import annotations
+from datetime import datetime
+from fastapi import APIRouter, HTTPException
+from ..database.models import Note
+from ..database.repositories import repo
+from ..database.schemas import NoteIn, NoteOut
 
-from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field
-
-from app.api.deps import require_user
-from app.database import records
-
-router = APIRouter(prefix="/api/notes", tags=["Notes"])
+router = APIRouter(prefix="/notes", tags=["notes"])
 
 
-class NoteIn(BaseModel):
-    title: str = Field(default="", max_length=120)
-    content: str = Field(default="", max_length=5000)
+@router.get("", response_model=list[NoteOut])
+def search(q: str = "", category: str = ""):
+    return repo.notes(q, category)
 
 
-class NotePatch(BaseModel):
-    title: str | None = Field(default=None, min_length=1, max_length=120)
-    content: str | None = Field(default=None, max_length=5000)
+@router.post("", response_model=NoteOut, status_code=201)
+def create(body: NoteIn):
+    return repo.create(Note, **body.model_dump())
 
 
-def _all(user_id: int):
-    return {"notes": records.list_notes(user_id)}
+@router.put("/{note_id}", response_model=NoteOut)
+def update(note_id: int, body: NoteIn, base: datetime | None = None):
+    current = repo.get(Note, note_id)
+    if base and current and current.updated_at != base:
+        raise HTTPException(409, "This was changed on another device. Refresh and try again.")
+    row = repo.update(Note, note_id, **body.model_dump())
+    if not row:
+        raise HTTPException(404, "Note not found")
+    return row
 
 
-@router.get("")
-async def get_notes(user: dict = Depends(require_user)):
-    return _all(user["id"])
-
-
-@router.post("")
-async def create_note(body: NoteIn, user: dict = Depends(require_user)):
-    try:
-        records.add_note(user["id"], body.content, body.title or None)
-    except ValueError as error:
-        raise HTTPException(status_code=400, detail=str(error)) from error
-    records.log_action(user["id"], "note_create", "success", device_id=user.get("device_id"))
-    return _all(user["id"])
-
-
-@router.patch("/{note_id}")
-async def change_note(note_id: str, body: NotePatch, user: dict = Depends(require_user)):
-    fields = {key: value for key, value in body.model_dump().items() if value is not None}
-    try:
-        note = records.update_note(user["id"], note_id, **fields)
-    except ValueError as error:
-        raise HTTPException(status_code=400, detail=str(error)) from error
-    if note is None:
-        raise HTTPException(status_code=404, detail="Note not found.")
-    records.log_action(user["id"], "note_update", "success", device_id=user.get("device_id"))
-    return _all(user["id"])
-
-
-@router.delete("/{note_id}")
-async def remove_note(note_id: str, user: dict = Depends(require_user)):
-    if not records.delete_note(user["id"], note_id):
-        raise HTTPException(status_code=404, detail="Note not found.")
-    records.log_action(user["id"], "note_delete", "success", device_id=user.get("device_id"))
-    return _all(user["id"])
+@router.delete("/{note_id}", status_code=204)
+def delete(note_id: int, confirm: bool = False):
+    if not confirm:
+        raise HTTPException(409, "Deletion requires confirm=true")
+    if not repo.remove(Note, note_id):
+        raise HTTPException(404, "Note not found")
+    repo.log_action("delete_note", "success")
